@@ -1,6 +1,6 @@
 {
   "name": "ae-mcp",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Model Context Protocol server for Adobe After Effects, with an in-app bridge panel.",
   "type": "module",
   "bin": {

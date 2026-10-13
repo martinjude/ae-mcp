@@ -4,7 +4,7 @@ import { z } from "zod";
 import { BridgeError, call } from "../bridge.js";
 import { contactSheet, preparePreview } from "../image.js";
 import { paths } from "../paths.js";
-import { addNote, ensureProjectContext, projectContextEnabled, scheduleRefresh, type Snapshot } from "../project-context.js";
+import { addNote, type Brief, ensureProjectContext, projectContextEnabled, scheduleRefresh, type Snapshot, targetForAep, writeBrief } from "../project-context.js";
 import { bool, comp, int, num, parseJsonish, time } from "../schemas.js";
 import { fail, ok, type ToolDef } from "./registry.js";
 
@@ -142,30 +142,49 @@ export const projectTools: ToolDef[] = [
     title: "Project memory (.claude/CLAUDE.md)",
     category: "project",
     description:
-      "Read or add to this After Effects project's memory: .claude/CLAUDE.md next to the .aep, which Claude Code loads in later sessions. It holds a generated " +
-      "snapshot (comps, fonts, colors, footage, render queue) and Notes. operation: read | add_note | refresh. When you settle a convention (brand colors, " +
-      "fonts, naming, timing, layout rules) or the user states a preference, record it with add_note so future sessions follow it. Needs a saved project.",
+      "Read or update this After Effects project's memory: .claude/CLAUDE.md next to the .aep, which Claude Code loads in later sessions. It holds the user's " +
+      "Project brief (style, rhythm/tempo, brand, audience, delivery, instructions), a generated snapshot (comps, markers, fonts, colors, footage) and Notes. " +
+      "operation: read | add_note | set_brief | refresh. When the user describes the project's style, rhythm, tempo (BPM), brand, audience or delivery, save it " +
+      "with set_brief (only the fields given change). When you settle a convention or the user states a preference, record it with add_note. Needs a saved project.",
     input: {
-      operation: z.enum(["read", "add_note", "refresh"]),
+      operation: z.enum(["read", "add_note", "set_brief", "refresh"]),
       text: z.string().optional().describe("For add_note: one concise note, e.g. 'Titles: Inter Bold 120 px, white, cascade_in 0.8s'."),
+      brief: z
+        .preprocess(
+          parseJsonish,
+          z.object({
+            style: z.string().optional().describe("Visual style, mood, references."),
+            rhythm: z.string().optional().describe("Pacing, cutting on beats, typical animation lengths, easing feel."),
+            bpm: z.union([z.number(), z.string()]).optional().describe("Music tempo in BPM (beat = 60/BPM s)."),
+            brand: z.string().optional().describe("Colors, fonts, logo rules."),
+            audience: z.string().optional().describe("Audience and tone of voice."),
+            delivery: z.string().optional().describe("Formats, sizes, frame rate, durations, safe areas, captions."),
+            instructions: z.string().optional().describe("Do's and don'ts for Claude in this project."),
+          }),
+        )
+        .optional()
+        .describe("For set_brief: the fields to change (an empty string clears one). Keep the user's wording; don't drop what they wrote before unless asked."),
     },
     handler: async (args) => {
       if (!projectContextEnabled()) {
         throw new BridgeError("CONTEXT_DISABLED", "Project context files are turned off on this machine.", "Remove AEMCP_PROJECT_CONTEXT=0 or set \"projectContext\": true in the ae-mcp config.json.");
       }
       if (args.operation === "add_note" && !String(args.text ?? "").trim()) throw new BridgeError("BAD_VALUE", "Pass `text` for add_note.");
+      if (args.operation === "set_brief" && !(args.brief && Object.keys(args.brief).length)) throw new BridgeError("BAD_VALUE", "Pass `brief` with the fields to set, e.g. {rhythm: 'Cuts on every beat', bpm: 120}.");
       const snap = await call<Snapshot>("project_snapshot", {}, { timeoutMs: 30_000 });
       const aep = snap?.project?.path;
       if (!aep) throw new BridgeError("PROJECT_NOT_SAVED", "The After Effects project has never been saved, so it has no folder for notes.", "Ask the user where to save it, then project_file {operation: 'save_as', path: '/.../Name.aep'}.");
       const ctx = ensureProjectContext(aep, snap);
       if (!ctx) throw new BridgeError("NO_PROJECT_FOLDER", `The project folder (${dirname(aep)}) can't hold a .claude folder (home folder, root, or not writable).`);
       if (args.operation === "add_note") addNote(aep, String(args.text));
+      if (args.operation === "set_brief") writeBrief(targetForAep(aep)!, args.brief as Brief);
       return ok({
         file: ctx.claudeMd,
         written: ctx.written.length ? ctx.written : undefined,
         warnings: ctx.warnings.length ? ctx.warnings : undefined,
         content: args.operation === "refresh" ? undefined : readFileSync(ctx.claudeMd, "utf8"),
         added: args.operation === "add_note" ? args.text : undefined,
+        briefUpdated: args.operation === "set_brief" ? Object.keys(args.brief) : undefined,
       });
     },
   },

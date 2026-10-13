@@ -6,7 +6,7 @@ import { writeInstallInfo } from "./bridge.js";
 import { CLAUDE_INSTALL_HINT, childEnv, claudeHasServer, claudeStatus, resolveBin } from "./clients.js";
 import { getEngine } from "./engine.js";
 import { paths, readConfig, SERVER_NAME, SERVER_VERSION, serverSpec } from "./paths.js";
-import { ensureProjectContext, RISKY_TOOLS } from "./project-context.js";
+import { defaultPermissionMode, ensureProjectContext, isProjectDir, type PermissionMode, readPermissionMode, RISKY_TOOLS } from "./project-context.js";
 import { allTools } from "./tools/index.js";
 import { BAD, DOT, OK } from "./term.js";
 
@@ -29,9 +29,22 @@ export interface LaunchOptions {
   passthrough: string[];
 }
 
-/** Tool permissions given to a launched Claude Code session: everything except the risky tools. */
-export function allowedToolRules(): string[] {
-  return allTools.filter((t) => !RISKY_TOOLS.includes(t.name)).map((t) => `mcp__${SERVER_NAME}__${t.name}`);
+/** Tools pre-approved for a launched Claude Code session in the "standard" (default) or "all" mode. */
+export function allowedToolRules(mode: PermissionMode = "standard"): string[] {
+  return allTools.filter((t) => mode === "all" || !RISKY_TOOLS.includes(t.name)).map((t) => `mcp__${SERVER_NAME}__${t.name}`);
+}
+
+/** The project's permission mode (.claude/settings.json), else the default from config.json. */
+export function permissionModeFor(o: { aep?: string }, cwd: string): PermissionMode {
+  const dir = o.aep ? dirname(o.aep) : isProjectDir(cwd) ? cwd : null;
+  return (dir && readPermissionMode(dir)) || defaultPermissionMode();
+}
+
+/** Claude Code flags for a permission mode. */
+export function permissionArgs(mode: PermissionMode): string[] {
+  if (mode === "yolo") return ["--permission-mode", "bypassPermissions"];
+  if (mode === "ask") return [];
+  return ["--allowedTools", allowedToolRules(mode).join(",")];
 }
 
 export function parseLaunchArgs(argv: string[]): LaunchOptions {
@@ -71,6 +84,7 @@ interface Plan {
   args: string[];
   /** Custom commands are a shell string instead of bin + args. */
   shell?: string;
+  mode?: PermissionMode;
   installHint: string;
   notes: string[];
 }
@@ -96,8 +110,9 @@ function planFor(o: LaunchOptions, cwd: string): Plan {
   } else if (st.user && !st.user.current) {
     notes.push("Claude Code's registration points to another ae-mcp build; run `ae-mcp link` to update it.");
   }
-  args.push("--allowedTools", allowedToolRules().join(","));
-  return { label: ASSISTANTS.claude, bin: "claude", binPath: resolveBin("claude"), args, installHint: CLAUDE_INSTALL_HINT, notes };
+  const mode = permissionModeFor(o, cwd);
+  args.push(...permissionArgs(mode));
+  return { label: ASSISTANTS.claude, bin: "claude", binPath: resolveBin("claude"), args, installHint: CLAUDE_INSTALL_HINT, notes, mode };
 }
 
 function shq(s: string) {
@@ -192,7 +207,7 @@ export async function runLaunch(argv: string[]): Promise<number> {
       writeFileSync(script, body, "utf8");
       if (!win) chmodSync(script, 0o755);
       const where = openTerminal(script);
-      console.log(`Opened ${plan.label} in ${where} (folder: ${cwd}).`);
+      console.log(`Opened ${plan.label} in ${where} (folder: ${cwd}${plan.mode ? `, permissions: ${plan.mode}` : ""}).`);
     } catch (e: any) {
       console.log(`${BAD} ${e.message}`);
       return 1;

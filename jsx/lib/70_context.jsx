@@ -61,14 +61,27 @@ L.register("project_snapshot", {}, function (a) {
     var list = [];
     for (i = 0; i < comps.length; i++) {
         var c = comps[i];
-        var o = { name: c.name, width: c.width, height: c.height, frameRate: L.round(c.frameRate, 3), duration: L.round(c.duration, 2), numLayers: c.numLayers, usedIn: usedIn[c.id] || 0 };
+        var o = { ref: c, name: c.name, width: c.width, height: c.height, frameRate: L.round(c.frameRate, 3), duration: L.round(c.duration, 2), numLayers: c.numLayers, usedIn: usedIn[c.id] || 0 };
         if (c.parentFolder && c.parentFolder !== p.rootFolder) o.folder = c.parentFolder.name;
         list.push(o);
     }
     // Top-level comps (not used as precomps) first, then the rest; stable within each group.
     var top = [], rest = [];
     for (i = 0; i < list.length; i++) (list[i].usedIn ? rest : top).push(list[i]);
-    list = top.concat(rest);
+    list = top.concat(rest).slice(0, a.max_comps || 25);
+    // Timing landmarks for the main comps: composition markers (often beats or sections) and audio layers.
+    for (i = 0; i < list.length && i < top.length; i++) {
+        var mc = list[i].ref, mp = L.safe(function () { return mc.markerProperty; }, null), mk = [];
+        for (j = 1; mp && j <= mp.numKeys && mk.length < 12; j++) mk.push({ time: L.round(mp.keyTime(j), 2), comment: L.safe(function () { return mp.keyValue(j).comment; }, "") });
+        if (mk.length) list[i].markers = mk;
+        var au = [];
+        for (j = 1; j <= mc.numLayers && au.length < 3; j++) {
+            var al = mc.layer(j), as = L.safe(function () { return al.source; }, null);
+            if (as && as instanceof FootageItem && as.hasAudio && !as.hasVideo) au.push(al.name);
+        }
+        if (au.length) list[i].audio = au;
+    }
+    for (i = 0; i < list.length; i++) delete list[i].ref;
     var rq = [], q = p.renderQueue;
     for (i = 1; i <= q.numItems && rq.length < 10; i++) {
         var ri = q.item(i), st = L.safe(function () { return ri.status; }, null), name = String(st);
@@ -85,7 +98,7 @@ L.register("project_snapshot", {}, function (a) {
             expressionEngine: L.safe(function () { return p.expressionEngine; }, null),
             numItems: p.numItems
         },
-        comps: list.slice(0, a.max_comps || 25),
+        comps: list,
         numComps: comps.length,
         fonts: L.topKeys(fonts, 20),
         colors: L.topKeys(colors, 12),

@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync,
 import { join } from "node:path";
 import { getEngine } from "./engine.js";
 import { paths, PROTOCOL, SERVER_NAME, SERVER_VERSION, serverSpec } from "./paths.js";
+import { reviveBridge, reviveProblem, reviveSucceeded, waitForHeartbeat } from "./revive.js";
 
 /** Heartbeat the panel writes about once per second. */
 export interface PanelHeartbeat {
@@ -17,6 +18,8 @@ export interface PanelHeartbeat {
   errors: number;
   busy: { command: string; since: number } | null;
   project: string | null;
+  /** After Effects .app (macOS) or Support Files folder (Windows), panel 0.3+. */
+  appPath?: string | null;
 }
 
 export type ConnectionState = "connected" | "busy" | "stopped" | "not_responding" | "never_started";
@@ -75,12 +78,15 @@ export function connection(): Connection {
     return { state: "busy", panel, heartbeatAgeMs: age, message: `After Effects is busy running "${panel.busy.command}".` };
   }
   if (age > FRESH_MS) {
+    const problem = reviveProblem();
     return {
       state: "not_responding",
       panel,
       heartbeatAgeMs: age,
-      message: `The bridge panel has not responded for ${Math.round(age / 1000)}s.`,
-      fix: `Make sure After Effects is running and not showing a modal dialog, and that the AE MCP Bridge panel is open (${OPEN_PANEL}).`,
+      message: panel.running
+        ? `After Effects has paused the bridge for ${Math.round(age / 1000)}s. It does this while it saves or shows a dialog, and ae-mcp resumes it automatically once After Effects is free again.`
+        : `The bridge panel has not responded for ${Math.round(age / 1000)}s.`,
+      fix: problem ?? `Make sure After Effects is running and not showing a dialog (Save, Preferences, alerts). If it still doesn't answer, click Stop then Start in the AE MCP Bridge panel (${OPEN_PANEL}).`,
     };
   }
   if (!panel.running) {
@@ -107,10 +113,27 @@ export interface CallOptions {
   timeoutMs?: number;
 }
 
+/**
+ * The current connection, after trying to resume a bridge that After Effects paused (saves and
+ * dialogs cancel its script loop). Waits up to `waitMs` for the panel to answer again.
+ */
+export async function ensureConnected(waitMs = 12_000): Promise<Connection> {
+  let conn = connection();
+  const deadline = Date.now() + waitMs;
+  // A dialog may still be open (e.g. Save a Copy): retry every few seconds until the deadline.
+  while (conn.state === "not_responding" && conn.panel?.running && Date.now() < deadline) {
+    const r = await reviveBridge(conn.panel, conn.heartbeatAgeMs, true);
+    if (r === "unavailable" || r === "denied" || r === "not_needed") break;
+    await waitForHeartbeat(readPanel, Math.min(3000, Math.max(0, deadline - Date.now())));
+    conn = connection();
+  }
+  return conn;
+}
+
 /** Send one command to After Effects and wait for its result. */
 export async function call<T = any>(command: string, args: Record<string, unknown> = {}, opts: CallOptions = {}): Promise<T> {
   ensureDirs();
-  const conn = connection();
+  const conn = await ensureConnected();
   if (conn.state !== "connected" && conn.state !== "busy") {
     throw new BridgeError("NOT_CONNECTED", conn.message, conn.fix);
   }
@@ -126,6 +149,7 @@ export async function call<T = any>(command: string, args: Record<string, unknow
 
   const timeoutMs = opts.timeoutMs ?? 30_000;
   const started = Date.now();
+  let revivedDuringCall = false;
   let delay = 15;
   while (true) {
     if (existsSync(resFile)) {
@@ -149,9 +173,14 @@ export async function call<T = any>(command: string, args: Record<string, unknow
           : "After Effects is still working on it (long render or heavy project). Check After Effects before retrying.",
       );
     }
-    // The panel only ticks when AE is idle; if it stopped beating and never claimed our request, fail fast.
+    // The panel only ticks when AE is idle; if it stopped beating and never claimed our request, try to
+    // resume it once (a save may have paused it), then fail fast.
     if (unclaimed && elapsed > 2500) {
-      const c = connection();
+      let c = connection();
+      if (c.state === "not_responding" && !revivedDuringCall) {
+        revivedDuringCall = true;
+        c = await ensureConnected();
+      }
       if (c.state === "not_responding" || c.state === "stopped" || c.state === "never_started") {
         try { unlinkSync(reqFile); } catch { /* claimed meanwhile */ }
         throw new BridgeError("NOT_CONNECTED", c.message, c.fix);
@@ -181,13 +210,29 @@ function writeServerHeartbeat() {
   }
 }
 
+/** Resume the bridge in the background after a save or dialog paused it, so it is ready before the next tool call. */
+let watching = false;
+function watchBridge() {
+  if (watching) return;
+  const c = connection();
+  if (c.state === "connected") return reviveSucceeded();
+  if (c.state !== "not_responding" || !c.panel?.running) return;
+  watching = true;
+  reviveBridge(c.panel, c.heartbeatAgeMs)
+    .catch(() => "failed")
+    .finally(() => { watching = false; });
+}
+
 /** Advertise this server to the panel (it shows "Connected: <client>") and clean stale files. */
 export function startPresence() {
   ensureDirs();
   writeInstallInfo();
   cleanupStale();
   writeServerHeartbeat();
-  const timer = setInterval(writeServerHeartbeat, 3000);
+  const timer = setInterval(() => {
+    writeServerHeartbeat();
+    watchBridge();
+  }, 3000);
   timer.unref();
   const bye = () => {
     try { unlinkSync(serverFile()); } catch { /* gone */ }
@@ -197,7 +242,7 @@ export function startPresence() {
 }
 
 /** Features of this server's CLI that the panel can rely on (it calls `launch` and `link`). */
-export const CLI_FEATURES = ["launch", "link"];
+export const CLI_FEATURES = ["launch", "link", "permissions", "brief"];
 
 export function writeInstallInfo() {
   try {

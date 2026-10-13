@@ -86,6 +86,12 @@ try {
   }
   await step("run_extendscript", { code: "var c = aemcp.findComp('" + COMP + "'); return { n: c.numLayers, first: c.layer(1) };" }, (d) => d.result.n >= 8);
   await step("render_composition", { comp: COMP, list_templates: true }, (d) => d.outputModuleTemplates.length > 0);
+  // project snapshot (engine side): comp markers are timing landmarks
+  await step("run_extendscript", { code: "var s = aemcp.commands.project_snapshot.fn({}); for (var i = 0; i < s.comps.length; i++) if (s.comps[i].name === '" + COMP + "') return s.comps[i]; return null;" }, (d) => d.result && d.result.markers && d.result.markers[0].comment === "Beat");
+  // After Effects cancels the bridge loop when it saves or shows a dialog; the server must resume it.
+  await step("run_extendscript", { code: "app.cancelTask($.global.AEMCP_BRIDGE.taskId); return 'loop stopped';" });
+  await new Promise((r) => setTimeout(r, 5000));
+  await step("get_composition", { comp: COMP }, (d) => d.name === COMP);
   // speed & feedback
   await step("get_selection", {}, (d) => d.activeComp === COMP && Array.isArray(d.selectedLayers));
   await step("batch", { operations: [{ tool: "add_text_layer", args: { comp: COMP, name: "Batch T", text: "Batch", font_size: 60 } }, { tool: "add_shape_layer", args: { comp: COMP, shape: "rectangle", name: "Batch R", size: [120, 60], fill_color: "#33AAFF" } }] }, (d) => d.ran === 2 && d.failed === 0);

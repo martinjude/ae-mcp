@@ -55,17 +55,57 @@ when the bridge is stopped. It also shows the AE version, the engine version, an
   ```
   `ae-mcp launch claude --dry-run` prints what would run.
 
+### Staying connected when After Effects saves
+
+After Effects cancels script panels' timers whenever it shows a modal window: saving (the progress
+dialog), Save a Copy, auto-save, alerts, Preferences. The bridge loop is such a timer, so it used to stop
+after every save. Now it comes back on its own:
+- the ae-mcp server notices the silence within ~3 s and restarts the loop from outside (AppleScript
+  `DoScriptFile` on macOS, `AfterFX.exe -r` on Windows), and any tool call waits for it to resume;
+- without a running MCP client, hovering the panel restarts the loop (so does Stop then Start).
+
+On macOS the first resume asks permission to let your terminal control After Effects. `ae-mcp setup`
+asks it up front; `ae-mcp allow-resume` asks again, and `ae-mcp doctor` shows the status.
+
+### Permissions per project
+
+Choose how much Claude Code may do without asking, per project, from the panel's **Permissions** menu,
+or with `ae-mcp permissions <mode> [--aep FILE | --dir DIR]`:
+
+| Mode | What runs without asking |
+|---|---|
+| `ask` | Nothing: Claude Code asks before every After Effects tool. |
+| `standard` (default) | Every After Effects tool except `run_extendscript` and `project_file` (open/new/save as). |
+| `all` | Every After Effects tool. |
+| `yolo` | Everything, including shell commands and file edits (Claude Code `bypassPermissions`). |
+
+The mode is stored in the project's `.claude/settings.json` (only the `after-effects` rules and the bypass
+setting are changed; your own rules stay). Launch applies it. Unsaved projects and new ones use the
+default: `ae-mcp permissions <mode> --default` (or the menu while no project is saved). Models can't change
+these settings: there is deliberately no tool for it.
+
+### Project brief: style, rhythm and everything Claude should know
+
+Click **Brief…** in the panel (or `ae-mcp brief --set style="…" --set bpm=124`) to describe the project:
+**Style & look**, **Rhythm & timing** (with an optional tempo in BPM, so Claude can place keyframes on
+beats: 1 beat = 60/BPM s), **Brand**, **Audience & tone**, **Delivery** and **Instructions for Claude**.
+It is saved at the top of the project's `.claude/CLAUDE.md`, which Claude Code reads at the start of every
+session; `ae_status` also returns it to other MCP clients. When you tell Claude about the style or rhythm
+in chat, it saves that with `project_notes` (`set_brief`). You can also edit the brief block in the file;
+extra `###` sections you add are kept.
+
 ### Project memory: the `.claude` folder
 
 When the server works with a **saved** project, it creates a `.claude` folder next to the `.aep`:
 
 | File | What it holds |
 |---|---|
-| `.claude/CLAUDE.md` | A generated snapshot (comps, sizes, fps, fonts and colors in use, missing footage, render queue), working rules, and **Notes** for conventions and decisions. Claude Code loads it automatically when started in that folder. |
-| `.claude/settings.json` | Pre-approves the `after-effects` tools; `run_extendscript` and `project_file` still ask. Only created once, and never overrides your own rules. |
+| `.claude/CLAUDE.md` | Your **Project brief**, a generated snapshot (comps, sizes, fps, composition markers and audio, fonts and colors in use, missing footage, render queue), working rules, and **Notes** for conventions and decisions. Claude Code loads it automatically when started in that folder. |
+| `.claude/settings.json` | The project's permission mode (see above); `standard` when first created. Your own rules are kept. |
 | `.claude/skills/after-effects/SKILL.md` | The cookbook as a Claude Code skill, regenerated when ae-mcp is upgraded. |
 
-Only the snapshot block of `CLAUDE.md` is ever rewritten; everything else is yours. The model records
+ae-mcp only rewrites the snapshot block of `CLAUDE.md` (and the brief block when you save the brief);
+everything else is yours. The model records
 conventions with `project_notes` (`add_note`), and `ae_status` returns the notes to any MCP client.
 Turn it off with `"projectContext": false` in `config.json` or `AEMCP_PROJECT_CONTEXT=0`.
 

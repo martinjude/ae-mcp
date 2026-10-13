@@ -1,7 +1,7 @@
 import { homedir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
-import { readFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 
 /** Same location ExtendScript resolves as `Folder.userData + "/ae-mcp"`. */
 export function appDataRoot(): string {
@@ -61,13 +61,20 @@ export interface UserConfig {
   workingDir?: string;
   /** Create/refresh a .claude folder next to saved .aep projects (default true). */
   projectContext?: boolean;
+  /** Claude Code permission mode for new and unsaved projects: ask | standard (default) | all | yolo. */
+  permissions?: string;
 }
 
 export function readConfig(): UserConfig {
   try {
-    const c = JSON.parse(readFileSync(paths.config, "utf8").replace(/^﻿/, ""));
+    const c = JSON.parse(readFileSync(paths.config, "utf8").replace(/^\uFEFF/, ""));
     return c && typeof c === "object" ? c : {};
   } catch {
     return {};
   }
+}
+
+export function writeConfig(patch: UserConfig) {
+  mkdirSync(paths.root, { recursive: true });
+  writeFileSync(paths.config, JSON.stringify({ ...readConfig(), ...patch }, null, 2) + "\n", "utf8");
 }

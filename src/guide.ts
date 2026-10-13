@@ -2,14 +2,14 @@
 export const INSTRUCTIONS = `This server controls Adobe After Effects.
 
 How to work well:
-1. Call ae_status first. If it is not connected, tell the user its "fix" text and stop. If it returns projectNotes, follow those project conventions.
+1. Call ae_status first. If it is not connected, call it once more a few seconds later (the bridge resumes by itself after After Effects saves or closes a dialog); if it still is not connected, tell the user its "fix" text. Follow the projectBrief it returns (style, rhythm: with a tempo, place keyframes on beats = 60/BPM s; brand) and the projectNotes.
 2. Look before you edit: get_composition lists layers (index 1 = top); get_layer shows transform, effects and keyframes; get_properties gives exact property paths; get_selection shows what the user selected.
 3. References: "comp" = composition name (omit it to use the active composition). "layer" = layer name or 1-based index.
 4. Units: time in seconds; position in pixels from the comp's top-left (comp center = [width/2, height/2]); scale and opacity in percent; rotation in degrees; colors as "#RRGGBB".
 5. Prefer the high-level tools: add_text_layer / add_shape_layer / add_solid_layer, set_layer for transform and switches, quick_animate for fades, slides, pops and spins, text_animator for per-character text animation, set_keyframes for custom motion and edit_keyframes to refine easing/timing, edit_shape for repeaters and other shape operators, layer_styles for shadows/strokes/glows, arrange_layers to align, distribute and stagger, apply_effect for effects. Use set_property for anything else.
 6. Several steps at once: batch runs many tool calls in one round trip and one undo step.
 7. After visual changes, call capture_frame to see the result (frames: 6 gives a contact sheet of the motion) and fix what looks wrong.
-8. Each modifying call is one undo step; "undo" reverts it. Record lasting project conventions with project_notes add_note.
+8. Each modifying call is one undo step; "undo" reverts it. Record lasting project conventions with project_notes add_note; when the user describes the style, rhythm, tempo or brand, save it with project_notes set_brief.
 9. Errors explain what went wrong and list valid options (layer names, property paths, effect names). Read the hint and retry with corrected arguments.
 10. run_extendscript is a last resort when no tool fits.
 More examples: read the resource ae-mcp://guide.`;
@@ -86,9 +86,11 @@ supports modern syntax; helpers: wiggle(f, a), loopOut("cycle"), linear(t, t1, t
 capture_frame {frames: 6} returns one contact sheet across the work area; capture_frame {times: [0.2, 0.6, 1.0]} for exact moments.
 Compare with the intent, then fix and look again.
 
-## Project memory
-Saved projects get a .claude folder next to the .aep: CLAUDE.md (snapshot + conventions + notes), settings and this cookbook as a skill.
+## Project memory and brief
+Saved projects get a .claude folder next to the .aep: CLAUDE.md (the user's brief, a snapshot, conventions, notes), settings and this cookbook as a skill.
+project_notes {operation: "set_brief", brief: {rhythm: "Snappy, cuts on the beat", bpm: 120}} saves what the user says about style/rhythm/brand.
 project_notes {operation: "add_note", text: "Brand orange #FF5A1F; titles Inter Bold"} records a convention for later sessions.
+With a tempo, 1 beat = 60/BPM s (120 BPM: 0.5 s); composition markers in the snapshot often mark beats or sections.
 
 ## Paths
 Property paths use "/" between levels. Each level may be the display name, the internal match name,

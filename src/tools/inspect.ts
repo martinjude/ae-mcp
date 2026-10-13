@@ -1,8 +1,8 @@
 import { z } from "zod";
-import { call, connection } from "../bridge.js";
+import { call, ensureConnected } from "../bridge.js";
 import { getEngine } from "../engine.js";
 import { paths, SERVER_VERSION } from "../paths.js";
-import { projectDirFor, readNotes, scheduleRefresh } from "../project-context.js";
+import { briefText, projectDirFor, readNotes, scheduleRefresh } from "../project-context.js";
 import { bool, comp, int, layer } from "../schemas.js";
 import { fail, ok, type ToolDef } from "./registry.js";
 
@@ -17,7 +17,8 @@ export const inspectTools: ToolDef[] = [
       "Call this FIRST in a session. If it reports not connected, relay the `fix` text to the user and stop.",
     input: {},
     handler: async () => {
-      const conn = connection();
+      // A save or dialog in After Effects pauses the bridge; this resumes it (and waits briefly) when needed.
+      const conn = await ensureConnected();
       const engine = getEngine();
       const base = {
         connected: conn.state === "connected" || conn.state === "busy",
@@ -38,18 +39,23 @@ export const inspectTools: ToolDef[] = [
         }
         const aep: string | null = ae?.project?.path ?? null;
         let projectNotes: string | undefined;
+        let projectBrief: string | undefined;
         if (aep) {
           // Keep <project folder>/.claude/CLAUDE.md current (in the background, throttled).
           scheduleRefresh(aep);
           const n = readNotes(aep);
           if (n) projectNotes = n.length > 3000 ? n.slice(0, 3000) + "\n..." : n;
+          const dir = projectDirFor(aep);
+          const b = dir ? briefText(dir) : null;
+          if (b) projectBrief = b.length > 4000 ? b.slice(0, 4000) + "\n..." : b;
         }
         const ctxDir = aep ? projectDirFor(aep) : null;
         return ok({
           ...base,
           afterEffects: ae,
           notes: notes.length ? notes : undefined,
-          projectContext: ctxDir ? `${ctxDir}/.claude/CLAUDE.md (project memory; add conventions with project_notes)` : undefined,
+          projectContext: ctxDir ? `${ctxDir}/.claude/CLAUDE.md (project memory: brief, snapshot, notes; update with project_notes)` : undefined,
+          projectBrief,
           projectNotes,
         });
       } catch (e) {

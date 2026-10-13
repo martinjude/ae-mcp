@@ -539,13 +539,19 @@ L.register("layer_styles", { undo: true }, function (a) {
         var on = L.safe(function () { return G().enabled; }, false);
         if (want && !on) {
             if (!selected) {
-                L.openInViewer(comp);
+                // Layer menu commands act on the selected layers of the focused composition.
+                var viewer = L.safe(function () { return comp.openInViewer(); }, null);
+                if (viewer) L.safe(function () { viewer.setActive(); });
                 for (k = 1; k <= comp.numLayers; k++) if (comp.layer(k).selected) comp.layer(k).selected = false;
                 layer.selected = true;
                 selected = true;
             }
             app.executeCommand(def.id);
-            if (!L.safe(function () { return G().enabled; }, false)) throw L.err("UNSUPPORTED", "After Effects did not add the '" + spec.type + "' style.", "Select the layer and use Layer > Layer Styles in After Effects.");
+            if (!L.safe(function () { return G().enabled; }, false)) {
+                var act = L.safe(function () { return app.project.activeItem.name; }, null), sel = comp.selectedLayers.length;
+                throw L.err("UNSUPPORTED", "After Effects did not add the '" + spec.type + "' style (active item: " + act + ", selected layers: " + sel + ", locked: " + layer.locked + ").",
+                    "Click into the composition's timeline in After Effects and retry, or select the layer and use Layer > Layer Styles.");
+            }
         } else if (!want && on) {
             try { G().enabled = false; } catch (e0) { errors.push(spec.type + ": can't be turned off from scripts (" + L.formatError(e0).message + ")"); }
         }

@@ -26,12 +26,21 @@ const text = (r) => r.content.filter((c) => c.type === "text").map((c) => c.text
 /* ---------------- fake panel ---------------- */
 const seen = [];
 let panelTimer = null;
+let paused = false; // like After Effects after a save: the panel says running but its loop stopped
+const reviveFlag = join(home, "revived.flag");
+let revives = 0;
 function writeJson(file, obj) { writeFileSync(file + ".tmp", JSON.stringify(obj)); renameSync(file + ".tmp", file); }
 function startFakePanel() {
   for (const d of ["requests", "responses", "servers", "engine"]) mkdirSync(join(bridge, d), { recursive: true });
   const beat = () => writeJson(join(bridge, "panel.json"), { protocol: 1, panelVersion: "0.1.0", aeVersion: "26.5x12", language: "fr_FR", engineVersion: null, running: true, time: Date.now(), startedAt: Date.now(), processed: seen.length, errors: 0, busy: null, project: "Test.aep" });
   beat();
   panelTimer = setInterval(() => {
+    if (paused) {
+      if (!existsSync(reviveFlag)) return;
+      unlinkSync(reviveFlag);
+      paused = false;
+      revives++;
+    }
     beat();
     for (const f of readdirSync(join(bridge, "requests")).filter((f) => f.endsWith(".json")).sort()) {
       const id = f.replace(/\.json$/, "");
@@ -66,7 +75,8 @@ function startFakePanel() {
 }
 
 /* ---------------- client ---------------- */
-const transport = new StdioClientTransport({ command: process.execPath, args: [join(root, "dist", "index.js")], env: { ...process.env, AEMCP_HOME: home }, stderr: "inherit" });
+const reviveCmd = `"${process.execPath}" -e "require('fs').writeFileSync(process.argv[1], 'x')" "${reviveFlag}"`;
+const transport = new StdioClientTransport({ command: process.execPath, args: [join(root, "dist", "index.js")], env: { ...process.env, AEMCP_HOME: home, AEMCP_REVIVE_COMMAND: reviveCmd }, stderr: "inherit" });
 const client = new Client({ name: "e2e-test", version: "1.0.0" });
 
 try {
@@ -156,6 +166,25 @@ try {
   r = await client.callTool({ name: "ae_status", arguments: {} });
   check(/projectNotes/.test(text(r)) && /Inter Bold, white/.test(text(r)), "ae_status returns the project notes");
 
+  console.log("\nBridge paused by After Effects (save / dialog)");
+  paused = true;
+  await sleep(4500); // heartbeat goes stale
+  const t1 = Date.now();
+  r = await client.callTool({ name: "get_composition", arguments: {} });
+  check(!r.isError && revives >= 1 && Date.now() - t1 < 12000, `a tool call resumes the paused bridge and succeeds (${Date.now() - t1} ms)`);
+  paused = true;
+  await sleep(4500);
+  for (let i = 0; i < 60 && paused; i++) await sleep(200); // no tool call: the server's background check revives it
+  check(!paused && revives >= 2, "the server resumes a paused bridge in the background");
+  check(existsSync(join(bridge, "revive.jsx")) && /AEMCP_revive/.test(readFileSync(join(bridge, "revive.jsx"), "utf8")), "the revive script is written to the bridge folder");
+
+  console.log("\nBrief through MCP");
+  r = await client.callTool({ name: "project_notes", arguments: { operation: "set_brief", brief: { rhythm: "Snappy, cuts on the beat", bpm: "120" } } });
+  check(!r.isError && /Tempo: 120 BPM \(1 beat = 0.5 s/.test(readFileSync(md, "utf8")) && /Snappy, cuts on the beat/.test(readFileSync(md, "utf8")), "project_notes set_brief writes the brief with the tempo");
+  r = await client.callTool({ name: "ae_status", arguments: {} });
+  check(/projectBrief/.test(text(r)) && /Snappy/.test(text(r)), "ae_status returns the project brief");
+  check(readFileSync(md, "utf8").indexOf("ae-mcp:begin brief") < readFileSync(md, "utf8").indexOf("ae-mcp:begin snapshot"), "the brief comes before the snapshot");
+
   check(seen.every((q) => q.protocol === 1 && /^[0-9a-f]{12}$/.test(q.engineVersion)), "every request names protocol + engine version");
   check(readdirSync(join(bridge, "requests")).length === 0 && readdirSync(join(bridge, "responses")).length === 0, "request/response files are cleaned up");
 } catch (e) {
@@ -175,6 +204,40 @@ check(out.status === 0 && out.stdout.includes(`cd '${projDir}'`) && /--allowedTo
 check(/claude --version|BIN=|command -v claude/.test(out.stdout), "launch script checks that claude is installed");
 out = cli("launch", "nope");
 check(out.status === 2 && /Unknown assistant/.test(out.stderr), "launch rejects unknown assistants");
+const pdir = join(home, "Perm Job");
+mkdirSync(join(pdir, ".claude"), { recursive: true });
+writeFileSync(join(pdir, "Perm Job.aep"), "");
+writeFileSync(join(pdir, ".claude", "settings.json"), JSON.stringify({ model: "opus", permissions: { allow: ["Bash(ls:*)"], deny: ["mcp__after-effects__undo"] } }));
+const settings2 = () => JSON.parse(readFileSync(join(pdir, ".claude", "settings.json"), "utf8"));
+out = cli("permissions", "yolo", "--dir", pdir);
+let st = settings2();
+check(out.status === 0 && st.permissions.defaultMode === "bypassPermissions" && st.permissions.allow.includes("mcp__after-effects") && st.permissions.allow.includes("Bash(ls:*)") && st.model === "opus" && st.permissions.deny[0] === "mcp__after-effects__undo", "permissions yolo sets bypass and keeps the user's own settings");
+check(/--permission-mode bypassPermissions/.test(cli("launch", "claude", "--new-window", "--dry-run", "--cwd", pdir).stdout), "launch in a YOLO project bypasses permissions");
+out = cli("permissions", "ask", "--dir", pdir);
+st = settings2();
+check(out.status === 0 && !st.permissions.defaultMode && !(st.permissions.allow ?? []).includes("mcp__after-effects") && st.permissions.ask.includes("mcp__after-effects") && st.permissions.allow.includes("Bash(ls:*)"), "permissions ask removes the pre-approval");
+check(!/--allowedTools|--permission-mode/.test(cli("launch", "claude", "--new-window", "--dry-run", "--cwd", pdir).stdout), "launch in an 'ask' project pre-approves nothing");
+out = cli("permissions", "all", "--dir", pdir);
+check(/run_extendscript/.test(cli("launch", "claude", "--new-window", "--dry-run", "--cwd", pdir).stdout) && !settings2().permissions.ask, "permissions all pre-approves every tool");
+out = cli("permissions", "standard", "--dir", pdir);
+check(/Permissions for Perm Job.aep: standard/.test(cli("permissions", "--dir", pdir).stdout) && settings2().permissions.ask.includes("mcp__after-effects__project_file"), "permissions standard; show reports the mode");
+out = cli("permissions", "nope", "--dir", pdir);
+check(out.status === 2 && /Unknown mode/.test(out.stderr), "unknown permission modes are rejected");
+out = cli("permissions", "all", "--default");
+check(out.status === 0 && JSON.parse(readFileSync(join(home, "config.json"), "utf8")).permissions === "all", "permissions --default sets the default for new projects");
+
+out = cli("brief", "--dir", pdir, "--set", "style=Minimal, lots of air", "--set", "bpm=128");
+const pmd = readFileSync(join(pdir, ".claude", "CLAUDE.md"), "utf8");
+check(out.status === 0 && /### Style & look\nMinimal, lots of air/.test(pmd) && /Tempo: 128 BPM/.test(pmd), "brief --set writes sections and the tempo");
+writeFileSync(join(pdir, ".claude", "CLAUDE.md"), pmd.replace("<!-- ae-mcp:end brief -->", "### Music\nUse the drop at 0:12\n<!-- ae-mcp:end brief -->"));
+writeFileSync(join(home, "patch.json"), JSON.stringify({ audience: "Étudiants, ton chaleureux", style: "Épuré" }));
+out = cli("brief", "--dir", pdir, "--set-file", join(home, "patch.json"));
+out = cli("brief", "--dir", pdir, "--json");
+const bj = JSON.parse(out.stdout);
+check(bj.audience === "Étudiants, ton chaleureux" && bj.style === "Épuré" && bj.bpm === 128 && bj.extra?.Music === "Use the drop at 0:12" && /^[\x00-\x7f]*$/.test(out.stdout), "brief round-trips (accents escaped for the panel, extra sections kept)");
+out = cli("brief", "--dir", pdir, "--set", "nope=1");
+check(out.status === 1 && /unknown brief field/.test(out.stderr), "unknown brief fields are rejected");
+
 out = cli("help");
 check(out.status === 0 && /ae-mcp link/.test(out.stdout) && /ae-mcp claude/.test(out.stdout), "help lists link and claude");
 rmSync(home, { recursive: true, force: true });

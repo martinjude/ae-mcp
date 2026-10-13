@@ -5,7 +5,12 @@ import { connection, writeInstallInfo } from "./bridge.js";
 import { claudeStatus, linkClaude, resolveBin, unlinkClaude } from "./clients.js";
 import { getEngine } from "./engine.js";
 import { runLaunch } from "./launch.js";
-import { panelFile, panelVersionOf, paths, SERVER_NAME, SERVER_VERSION, serverSpec } from "./paths.js";
+import { primeAutomation, reviveProblem } from "./revive.js";
+import { panelFile, panelVersionOf, paths, SERVER_NAME, SERVER_VERSION, serverSpec, writeConfig } from "./paths.js";
+import {
+  applyPermissionMode, BRIEF_SECTIONS, type Brief, defaultPermissionMode, ensureContext, isPermissionMode, isProjectDir, PERMISSION_HELP,
+  PERMISSION_MODES, type ProjectTarget, readBrief, readPermissionMode, renderBrief, targetForAep, targetForDir, writeBrief,
+} from "./project-context.js";
 import { BAD, DOT, OK } from "./term.js";
 
 const PANEL_NAME = basename(panelFile);
@@ -149,14 +154,31 @@ function cmdDoctor() {
   const pref = scriptingPrefStatus();
   line(pref.startsWith("enabled") ? true : pref.startsWith("DISABLED") ? false : null, "Scripting file/network access", pref);
   line(conn.state === "connected" || conn.state === "busy", "Bridge", `${conn.state} - ${conn.message}${conn.fix ? `\n      fix: ${conn.fix}` : ""}`);
+  const blocked = reviveProblem();
+  if (process.platform === "darwin" || process.platform === "win32") {
+    line(blocked ? false : true, "Auto-resume after saves", blocked ?? (process.platform === "darwin" ? "AppleScript DoScriptFile (macOS asks once to let your terminal control After Effects)" : "AfterFX.exe -r"));
+  }
   if (conn.panel) line(null, "Panel", `v${conn.panel.panelVersion} in AE ${conn.panel.aeVersion}, project "${conn.panel.project}", ${conn.panel.processed} commands handled`);
   claudeLines();
 }
 
-function cmdSetup(args: string[]) {
+async function cmdAllowResume() {
+  console.log(`${DOT} After Effects pauses script panels while it saves or shows a dialog; ae-mcp resumes the bridge through AppleScript.`);
+  console.log(`${DOT} macOS may ask to let this terminal control After Effects: click OK.`);
+  const r = await primeAutomation();
+  console.log(`${r.ok ? OK : BAD} ${r.message}`);
+  if (!r.ok) process.exitCode = 1;
+}
+
+async function cmdSetup(args: string[]) {
   cmdInstall(args);
   console.log("");
   linkClaude({ dryRun: args.includes("--dry-run") });
+  if (process.platform === "darwin" && !args.includes("--dry-run")) {
+    console.log("");
+    await cmdAllowResume();
+    process.exitCode = 0; // optional step: don't fail setup when After Effects isn't running
+  }
   if (!resolveBin("ae-mcp")) console.log("\nTip: run `npm link` in this folder to get the `ae-mcp` command everywhere (e.g. `ae-mcp claude`).");
   console.log("\nNext:");
   console.log(NEXT_STEPS.join("\n"));
@@ -172,6 +194,87 @@ function cmdLink(args: string[], unlink: boolean) {
   writeInstallInfo();
   const ok = unlink ? unlinkClaude({ dryRun: args.includes("--dry-run") }) : linkClaude({ dryRun: args.includes("--dry-run") });
   if (!ok) process.exitCode = 1;
+}
+
+function flag(args: string[], name: string): string | undefined {
+  const i = args.indexOf(name);
+  return i >= 0 ? args[i + 1] : undefined;
+}
+
+/** Project from --aep / --dir, else the current folder when it is a project folder. */
+function projectTarget(args: string[]): ProjectTarget | null {
+  const aep = flag(args, "--aep"), dir = flag(args, "--dir");
+  if (aep) return targetForAep(aep);
+  if (dir) return targetForDir(dir);
+  return isProjectDir(process.cwd()) ? targetForDir(process.cwd()) : null;
+}
+
+const NO_PROJECT = "No project: pass --aep <file.aep> or --dir <project folder>, or run this in the project's folder.";
+
+function cmdPermissions(args: string[]) {
+  const modeArg = args.find((a, i) => !a.startsWith("-") && args[i - 1] !== "--aep" && args[i - 1] !== "--dir");
+  const modes = PERMISSION_MODES.map((m) => `  ${m.padEnd(9)} ${PERMISSION_HELP[m]}`).join("\n");
+  if (modeArg && !isPermissionMode(modeArg)) {
+    console.error(`${BAD} Unknown mode "${modeArg}". Modes:\n${modes}`);
+    process.exitCode = 2;
+    return;
+  }
+  const mode = isPermissionMode(modeArg) ? modeArg : undefined;
+  if (args.includes("--default")) {
+    if (mode) writeConfig({ permissions: mode });
+    console.log(`${OK} Default permissions (new and unsaved projects): ${defaultPermissionMode()} - ${PERMISSION_HELP[defaultPermissionMode()]}`);
+    return;
+  }
+  const t = projectTarget(args);
+  if (!t) {
+    if (mode) { console.error(`${BAD} ${NO_PROJECT} Or use --default.`); process.exitCode = 2; return; }
+    console.log(`Default permissions: ${defaultPermissionMode()}\n\nModes:\n${modes}\n\nSet one: ae-mcp permissions <mode> [--aep FILE | --dir DIR | --default]`);
+    return;
+  }
+  if (mode) {
+    try {
+      if (!ensureContext(t)) throw new Error("project context files are turned off (projectContext: false / AEMCP_PROJECT_CONTEXT=0)");
+      applyPermissionMode(t.dir, mode);
+    } catch (e: any) {
+      console.error(`${BAD} Could not update ${t.dir}/.claude/settings.json: ${e?.message ?? e}`);
+      process.exitCode = 1;
+      return;
+    }
+  }
+  const cur = readPermissionMode(t.dir);
+  const shown = cur ?? defaultPermissionMode();
+  if (!mode) console.log(`Modes:\n${modes}\n`);
+  console.log(`${OK} Permissions for ${t.title}: ${shown}${cur ? "" : " (default)"} - ${PERMISSION_HELP[shown]}`);
+}
+
+/** JSON with non-ASCII escaped: the AE panel reads our output through system.callSystem. */
+const asciiJson = (v: unknown) => JSON.stringify(v).replace(/[\u007f-\uffff]/g, (c) => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0"));
+
+function cmdBrief(args: string[]) {
+  const t = projectTarget(args);
+  if (!t) { console.error(`${BAD} ${NO_PROJECT}`); process.exitCode = 2; return; }
+  const patch: Brief = {};
+  const file = flag(args, "--set-file");
+  try {
+    if (file) Object.assign(patch, JSON.parse(readFileSync(file, "utf8").replace(/^\uFEFF/, "")));
+    args.forEach((a, i) => {
+      if (a !== "--set") return;
+      const m = String(args[i + 1] ?? "").match(/^([a-z]+)=([\s\S]*)$/);
+      if (!m) throw new Error(`--set needs key=value, keys: ${BRIEF_SECTIONS.map((s) => s.key).join(", ")}, bpm`);
+      (patch as any)[m[1]] = m[2];
+    });
+    const known = new Set<string>([...BRIEF_SECTIONS.map((s) => s.key as string), "bpm", "intro", "extra"]);
+    for (const k of Object.keys(patch)) if (!known.has(k)) throw new Error(`unknown brief field "${k}" (fields: ${[...known].join(", ")})`);
+    if (Object.keys(patch).length) writeBrief(t, patch, args.includes("--replace"));
+  } catch (e: any) {
+    console.error(`${BAD} ${e?.message ?? e}`);
+    process.exitCode = 1;
+    return;
+  }
+  const b = readBrief(t.dir);
+  if (args.includes("--json")) console.log(asciiJson(b));
+  else if (Object.keys(patch).length) console.log(`${OK} Brief saved in ${t.dir}/.claude/CLAUDE.md`);
+  else console.log(renderBrief(b));
 }
 
 /** Shown when someone runs `ae-mcp` by hand: the bare command is the stdio server and would just wait. */
@@ -196,17 +299,24 @@ Usage:
                        (arguments after it go to claude, e.g. ae-mcp claude --continue)
   ae-mcp launch <claude|custom> [--cwd DIR] [--aep FILE] [--new-window] [--dry-run] [-- args]
                        start an assistant; --new-window opens a terminal window (used by the panel)
+  ae-mcp permissions [ask|standard|all|yolo] [--aep FILE | --dir DIR | --default]
+                       show or set what Claude Code may do without asking, per project
+  ae-mcp brief [--aep FILE | --dir DIR] [--set key=value ...] [--json]
+                       show or edit the project brief (style, rhythm, bpm, brand, audience, delivery,
+                       instructions) that Claude reads from .claude/CLAUDE.md
   ae-mcp link          register the server with Claude Code for every folder (user scope) and
                        remove per-folder duplicates;  ae-mcp unlink  removes it
   ae-mcp install       install/update the AE MCP Bridge panel in every After Effects version found
                        (--dir <ScriptUI Panels folder> to target a specific one)
+  ae-mcp allow-resume  macOS: let ae-mcp resume the bridge after After Effects saves (asks for the
+                       Automation permission once; setup does this too)
   ae-mcp doctor        diagnose the installation, the live connection and the Claude Code link
   ae-mcp config        print client configuration snippets
   ae-mcp serve         run the MCP server over stdio (what MCP clients launch; also the default)
 
-Settings for launching (optional): ${paths.config}
+Settings (optional): ${paths.config}
   {"terminal": "iTerm", "customCommand": "my-agent --mcp-config {mcpConfig}", "workingDir": "~/Motion",
-   "projectContext": true}`;
+   "projectContext": true, "permissions": "standard"}`;
 
 /** Handles CLI subcommands. Returns false when the process should run the MCP server. */
 export async function runCli(argv: string[]): Promise<boolean> {
@@ -221,7 +331,10 @@ export async function runCli(argv: string[]): Promise<boolean> {
     case "serve":
       return false;
     case "setup":
-      cmdSetup(rest);
+      await cmdSetup(rest);
+      return true;
+    case "allow-resume":
+      await cmdAllowResume();
       return true;
     case "install":
       cmdInstall(rest);
@@ -240,6 +353,12 @@ export async function runCli(argv: string[]): Promise<boolean> {
       return true;
     case "doctor":
       cmdDoctor();
+      return true;
+    case "permissions":
+      cmdPermissions(rest);
+      return true;
+    case "brief":
+      cmdBrief(rest);
       return true;
     case "config":
       console.log(clientConfig());
