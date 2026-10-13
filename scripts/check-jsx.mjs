@@ -66,8 +66,9 @@ if (existsSync(distTools)) {
       }
     }
   }
-  for (const f of readdirSync(join(root, "src", "tools"))) {
-    for (const m of readFileSync(join(root, "src", "tools", f), "utf8").matchAll(/call\("([a-z_]+)"/g)) used.add(m[1]);
+  // Commands called directly by server code (tool handlers, project context...).
+  for (const f of readdirSync(join(root, "src"), { recursive: true }).filter((f) => String(f).endsWith(".ts"))) {
+    for (const m of readFileSync(join(root, "src", String(f)), "utf8").matchAll(/call(?:<[^>]*>)?\("([a-z_]+)"/g)) used.add(m[1]);
   }
   for (const c of registered) if (!used.has(c)) fail("jsx/lib", `engine command "${c}" is not exposed by any tool`);
 } else {

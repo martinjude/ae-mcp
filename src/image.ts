@@ -40,3 +40,28 @@ export function preparePreview(buf: Buffer, maxSize: number, bg: [number, number
   }
   return { data: PNG.sync.write(dst), width: w, height: h };
 }
+
+/**
+ * Several frames in one image (left to right, top to bottom), so the model can judge motion in a
+ * single look. The grid is chosen to keep the sheet roughly square; the longest side fits `maxSize`.
+ */
+export function contactSheet(bufs: Buffer[], maxSize: number, bg: [number, number, number] | null): { data: Buffer; width: number; height: number; cols: number; rows: number } {
+  const first = PNG.sync.read(bufs[0]);
+  const n = bufs.length;
+  const cols = Math.max(1, Math.min(n, Math.ceil(Math.sqrt((n * first.height) / first.width))));
+  const rows = Math.ceil(n / cols);
+  const gap = 6;
+  const scale = Math.min(1, (maxSize - gap * (cols - 1)) / (cols * first.width), (maxSize - gap * (rows - 1)) / (rows * first.height));
+  const cellMax = Math.max(16, Math.floor(Math.max(first.width, first.height) * scale));
+  const cells = bufs.map((b) => PNG.sync.read(preparePreview(b, cellMax, bg).data));
+  const cw = Math.max(...cells.map((c) => c.width));
+  const ch = Math.max(...cells.map((c) => c.height));
+  const sheet = new PNG({ width: cols * cw + gap * (cols - 1), height: rows * ch + gap * (rows - 1) });
+  // Gutter color: mid gray, so frame edges stay visible on both dark and light comps.
+  for (let i = 0; i < sheet.data.length; i += 4) { sheet.data[i] = 96; sheet.data[i + 1] = 96; sheet.data[i + 2] = 96; sheet.data[i + 3] = 255; }
+  cells.forEach((c, idx) => {
+    const ox = (idx % cols) * (cw + gap), oy = Math.floor(idx / cols) * (ch + gap);
+    for (let y = 0; y < c.height; y++) c.data.copy(sheet.data, ((oy + y) * sheet.width + ox) * 4, y * c.width * 4, (y + 1) * c.width * 4);
+  });
+  return { data: PNG.sync.write(sheet), width: sheet.width, height: sheet.height, cols, rows };
+}

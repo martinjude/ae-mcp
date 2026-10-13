@@ -42,17 +42,22 @@ export function fail(e: unknown): CallToolResult {
 }
 
 /** Drop undefined keys so the engine can rely on "absent" meaning "not provided". */
-function clean(args: Record<string, unknown>) {
+export function clean(args: Record<string, unknown>) {
   const out: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(args ?? {})) if (v !== undefined) out[k] = v;
   return out;
 }
+
+/** Tools exposed by this server process (respects AEMCP_DISABLE / AEMCP_READONLY); used by `batch`. */
+const registered = new Map<string, ToolDef>();
+export const registeredTool = (name: string) => registered.get(name);
 
 export function registerTools(server: McpServer, defs: ToolDef[], opts: { disabled: Set<string>; readOnlyOnly: boolean }) {
   let count = 0;
   for (const def of defs) {
     if (opts.disabled.has(def.category) || opts.disabled.has(def.name)) continue;
     if (opts.readOnlyOnly && !def.readOnly) continue;
+    registered.set(def.name, def);
     server.registerTool(
       def.name,
       {

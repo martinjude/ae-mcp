@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { getEngine } from "./engine.js";
-import { packageRoot, paths, PROTOCOL, SERVER_VERSION } from "./paths.js";
+import { paths, PROTOCOL, SERVER_NAME, SERVER_VERSION, serverSpec } from "./paths.js";
 
 /** Heartbeat the panel writes about once per second. */
 export interface PanelHeartbeat {
@@ -196,10 +196,15 @@ export function startPresence() {
   for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.on(sig, () => { bye(); process.exit(0); });
 }
 
+/** Features of this server's CLI that the panel can rely on (it calls `launch` and `link`). */
+export const CLI_FEATURES = ["launch", "link"];
+
 export function writeInstallInfo() {
   try {
     mkdirSync(paths.root, { recursive: true });
-    writeFileSync(paths.installInfo, JSON.stringify({ serverPath: join(packageRoot, "dist", "index.js"), nodePath: process.execPath, serverVersion: SERVER_VERSION, time: Date.now() }, null, 2));
+    const spec = serverSpec();
+    writeFileSync(paths.installInfo, JSON.stringify({ serverPath: spec.args[0], nodePath: spec.command, serverVersion: SERVER_VERSION, features: CLI_FEATURES, time: Date.now() }, null, 2));
+    writeFileSync(paths.mcpConfig, JSON.stringify({ mcpServers: { [SERVER_NAME]: spec } }, null, 2));
   } catch {
     /* non-fatal */
   }

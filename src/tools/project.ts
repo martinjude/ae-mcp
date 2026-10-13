@@ -2,10 +2,11 @@ import { copyFileSync, existsSync, mkdirSync, readFileSync, statSync, unlinkSync
 import { dirname, join } from "node:path";
 import { z } from "zod";
 import { BridgeError, call } from "../bridge.js";
-import { preparePreview } from "../image.js";
+import { contactSheet, preparePreview } from "../image.js";
 import { paths } from "../paths.js";
-import { bool, comp, int, num, time } from "../schemas.js";
-import { fail, type ToolDef } from "./registry.js";
+import { addNote, ensureProjectContext, projectContextEnabled, scheduleRefresh, type Snapshot } from "../project-context.js";
+import { bool, comp, int, num, parseJsonish, time } from "../schemas.js";
+import { fail, ok, type ToolDef } from "./registry.js";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -31,28 +32,45 @@ export const projectTools: ToolDef[] = [
     category: "inspect",
     readOnly: true,
     description:
-      "Render one frame of a composition and return it as an image so you can SEE the result. Use it after visual changes to check layout, " +
-      "colors and animation poses (capture several times to check motion).",
+      "Render a frame of a composition and return it as an image so you can SEE the result. Use it after visual changes to check layout, " +
+      "colors and poses. To check MOTION in one look, pass `frames: 6` (evenly spread over the work area) or `times: [0, 0.5, 1]`: " +
+      "you get one contact-sheet image, frames left to right then top to bottom.",
     input: {
       comp,
       time: time("Time to render (default: the composition's current time).").optional(),
-      max_size: int("Longest side of the returned image in pixels (default 1024, max 2048).").optional(),
+      frames: int("Contact sheet: this many frames (2-12) evenly spread over the work area.").optional(),
+      times: z.preprocess(parseJsonish, z.array(time()).min(1).max(12)).optional().describe("Contact sheet: these times (max 12)."),
+      max_size: int("Longest side of the returned image in pixels (default 1024, contact sheets 1536; max 2048).").optional(),
       transparent: bool("Keep transparency instead of showing the comp background color.").optional(),
-      save_to: z.string().optional().describe("Also save the full-resolution PNG to this absolute path."),
+      save_to: z.string().optional().describe("Also save the full-resolution PNG to this absolute path (single frame only)."),
     },
     handler: async (args) => {
       mkdirSync(paths.captures, { recursive: true });
-      const file = join(paths.captures, `${Date.now()}-${process.pid}.png`);
+      const multi = Array.isArray(args.times) ? args.times.length : args.frames ? Math.max(1, Math.min(12, args.frames)) : 0;
+      const stamp = `${Date.now()}-${process.pid}`;
+      const files = multi ? Array.from({ length: multi }, (_, i) => join(paths.captures, `${stamp}-${i}.png`)) : [join(paths.captures, `${stamp}.png`)];
       try {
-        const info = await call("capture_frame", { comp: args.comp, time: args.time, output_path: file }, { timeoutMs: 120_000 });
-        await waitForFile(file, 60_000);
+        const info = multi
+          ? await call("capture_frames", { comp: args.comp, times: args.times, output_paths: files }, { timeoutMs: 60_000 + multi * 60_000 })
+          : await call("capture_frame", { comp: args.comp, time: args.time, output_path: files[0] }, { timeoutMs: 120_000 });
+        for (const f of files) await waitForFile(f, 60_000);
+        const bg = args.transparent || !Array.isArray(info?.bgColor) ? null : ([info.bgColor[0], info.bgColor[1], info.bgColor[2]] as [number, number, number]);
+        if (multi) {
+          const max = Math.min(2048, Math.max(256, args.max_size ?? 1536));
+          const sheet = contactSheet(files.map((f) => readFileSync(f)), max, bg);
+          return {
+            content: [
+              { type: "image", data: sheet.data.toString("base64"), mimeType: "image/png" },
+              { type: "text", text: JSON.stringify({ comp: info.comp, contactSheet: { cols: sheet.cols, rows: sheet.rows, order: "left to right, top to bottom" }, times: info.times, size: [info.width, info.height] }) },
+            ],
+          };
+        }
         if (args.save_to) {
           mkdirSync(dirname(args.save_to), { recursive: true });
-          copyFileSync(file, args.save_to);
+          copyFileSync(files[0], args.save_to);
         }
-        const bg = args.transparent || !Array.isArray(info?.bgColor) ? null : ([info.bgColor[0], info.bgColor[1], info.bgColor[2]] as [number, number, number]);
         const max = Math.min(2048, Math.max(64, args.max_size ?? 1024));
-        const img = preparePreview(readFileSync(file), max, bg);
+        const img = preparePreview(readFileSync(files[0]), max, bg);
         return {
           content: [
             { type: "image", data: img.data.toString("base64"), mimeType: "image/png" },
@@ -62,7 +80,7 @@ export const projectTools: ToolDef[] = [
       } catch (e) {
         return fail(e);
       } finally {
-        try { unlinkSync(file); } catch { /* not written */ }
+        for (const f of files) try { unlinkSync(f); } catch { /* not written */ }
       }
     },
   },
@@ -112,6 +130,44 @@ export const projectTools: ToolDef[] = [
       discard_unsaved: bool("Allow open/new to throw away unsaved changes.").optional(),
     },
     timeoutMs: () => 180_000,
+    handler: async (args) => {
+      const result = await call<any>("project_file", args, { timeoutMs: 180_000 });
+      // Saving or opening gives the project a folder: create/refresh its .claude context.
+      if (args.operation !== "info") scheduleRefresh(result?.path ?? result?.project?.path, true);
+      return ok(result);
+    },
+  },
+  {
+    name: "project_notes",
+    title: "Project memory (.claude/CLAUDE.md)",
+    category: "project",
+    description:
+      "Read or add to this After Effects project's memory: .claude/CLAUDE.md next to the .aep, which Claude Code loads in later sessions. It holds a generated " +
+      "snapshot (comps, fonts, colors, footage, render queue) and Notes. operation: read | add_note | refresh. When you settle a convention (brand colors, " +
+      "fonts, naming, timing, layout rules) or the user states a preference, record it with add_note so future sessions follow it. Needs a saved project.",
+    input: {
+      operation: z.enum(["read", "add_note", "refresh"]),
+      text: z.string().optional().describe("For add_note: one concise note, e.g. 'Titles: Inter Bold 120 px, white, cascade_in 0.8s'."),
+    },
+    handler: async (args) => {
+      if (!projectContextEnabled()) {
+        throw new BridgeError("CONTEXT_DISABLED", "Project context files are turned off on this machine.", "Remove AEMCP_PROJECT_CONTEXT=0 or set \"projectContext\": true in the ae-mcp config.json.");
+      }
+      if (args.operation === "add_note" && !String(args.text ?? "").trim()) throw new BridgeError("BAD_VALUE", "Pass `text` for add_note.");
+      const snap = await call<Snapshot>("project_snapshot", {}, { timeoutMs: 30_000 });
+      const aep = snap?.project?.path;
+      if (!aep) throw new BridgeError("PROJECT_NOT_SAVED", "The After Effects project has never been saved, so it has no folder for notes.", "Ask the user where to save it, then project_file {operation: 'save_as', path: '/.../Name.aep'}.");
+      const ctx = ensureProjectContext(aep, snap);
+      if (!ctx) throw new BridgeError("NO_PROJECT_FOLDER", `The project folder (${dirname(aep)}) can't hold a .claude folder (home folder, root, or not writable).`);
+      if (args.operation === "add_note") addNote(aep, String(args.text));
+      return ok({
+        file: ctx.claudeMd,
+        written: ctx.written.length ? ctx.written : undefined,
+        warnings: ctx.warnings.length ? ctx.warnings : undefined,
+        content: args.operation === "refresh" ? undefined : readFileSync(ctx.claudeMd, "utf8"),
+        added: args.operation === "add_note" ? args.text : undefined,
+      });
+    },
   },
   {
     name: "undo",

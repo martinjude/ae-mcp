@@ -16,6 +16,7 @@ await client.connect(new StdioClientTransport({ command: process.execPath, args:
 
 let failures = 0;
 const txt = (r) => r.content.filter((c) => c.type === "text").map((c) => c.text).join("\n");
+const check = (ok, label) => { if (!ok) failures++; console.log(`${ok ? "✓" : "✗"} ${label}`); };
 async function step(name, args, expect = () => true, { expectError = false } = {}) {
   const r = await client.callTool({ name, arguments: args });
   const t = txt(r);
@@ -29,8 +30,11 @@ async function step(name, args, expect = () => true, { expectError = false } = {
   return { r, data, t };
 }
 
+// Everything created during the run gets a higher item id; cleanup removes exactly those items.
+let startMaxId = null;
 try {
   await step("ae_status", {}, (d) => d.connected === true);
+  startMaxId = (await step("run_extendscript", { code: "var m = 0; for (var i = 1; i <= app.project.numItems; i++) m = Math.max(m, app.project.item(i).id); return m;" }, (d) => typeof d.result === "number")).data?.result ?? null;
   await step("create_composition", { name: COMP, width: 1280, height: 720, duration: 4, frame_rate: 25, bg_color: "#101820", folder: "__AEMCP_TEST_FOLDER__" }, (d) => d.created.width === 1280);
   await step("add_solid_layer", { comp: COMP, name: "BG Grad", color: "#203040" }, (d) => d.layer.type === "solid");
   await step("apply_effect", { comp: COMP, layer: "BG Grad", effect: "Gradient Ramp" }, (d) => d.effect.params.length > 3);
@@ -82,6 +86,25 @@ try {
   }
   await step("run_extendscript", { code: "var c = aemcp.findComp('" + COMP + "'); return { n: c.numLayers, first: c.layer(1) };" }, (d) => d.result.n >= 8);
   await step("render_composition", { comp: COMP, list_templates: true }, (d) => d.outputModuleTemplates.length > 0);
+  // speed & feedback
+  await step("get_selection", {}, (d) => d.activeComp === COMP && Array.isArray(d.selectedLayers));
+  await step("batch", { operations: [{ tool: "add_text_layer", args: { comp: COMP, name: "Batch T", text: "Batch", font_size: 60 } }, { tool: "add_shape_layer", args: { comp: COMP, shape: "rectangle", name: "Batch R", size: [120, 60], fill_color: "#33AAFF" } }] }, (d) => d.ran === 2 && d.failed === 0);
+  await step("batch", { operations: [{ tool: "set_layer", args: { comp: COMP, layer: "Batch R", opacity: 50 } }, { tool: "set_layer", args: { comp: COMP, layer: "Nope", opacity: 50 } }, { tool: "set_layer", args: { comp: COMP, layer: "Batch T", opacity: 50 } }] }, (d, t) => d.ran === 2 && d.failed === 1 && /stopped at the first error/.test(t));
+  await step("capture_frame", { comp: COMP, frames: 4, max_size: 1024 }, (_d, t, r) => r.content.some((c) => c.type === "image") && /"cols":2/.test(t));
+  // motion design
+  await step("text_animator", { comp: COMP, layer: "Title", preset: "cascade_in", duration: 0.8 }, (d) => /Percent Offset/.test(d.animation.property) && d.changes.length === 2);
+  await step("text_animator", { comp: COMP, layer: "Batch T", properties: { opacity: 0, blur: 10 }, based_on: "words", shape: "ramp_up", ease_high: 50, animate: { property: "offset", from: -100, to: 100 }, reverse: true }, (d) => d.animation.from === 100 && d.selector.based_on === "words");
+  await step("edit_keyframes", { comp: COMP, layer: "Ctrl", property: "Position", bezier: "ease_out_expo" }, (d) => Math.abs(d.results[0].edited[0].easeOut.influence - 16) < 0.5);
+  await step("edit_keyframes", { comp: COMP, layer: "Ctrl", property: "Position", shift: 0.5 }, (d) => d.results[0].edited[0].time === 0.5 && d.results[0].edited[1].time === 2.5);
+  await step("edit_keyframes", { comp: COMP, layer: "Ctrl", property: "Position", duration: 1 }, (d) => d.results[0].edited[1].time === 1.5 && Math.abs(d.results[0].edited[0].easeOut.influence - 16) < 0.5);
+  await step("edit_keyframes", { comp: COMP, layer: "Ctrl", property: "Position", reverse: true }, (d) => d.results[0].edited[0].value[0] === 740);
+  await step("edit_keyframes", { comp: COMP, layer: "Ctrl", property: "Position", interpolation: "hold", times: [0.5] }, (d) => d.results[0].edited.length === 1 && /hold/.test(d.results[0].edited[0].interpolation));
+  await step("edit_shape", { comp: COMP, layer: "Dot", add: [{ type: "repeater", copies: 4, position: [60, 0], end_opacity: 0 }, "round_corners", { type: "gradient_fill", gradient_type: "radial" }] }, (d, t) => d.added.length === 3 && /Gradient colors/.test(t));
+  await step("edit_shape", { comp: COMP, layer: "Dot", add_group: { shape: "ellipse", size: [40, 40], fill_color: "red", name: "Mini" } }, (d) => d.added[0].type === "group");
+  await step("layer_styles", { comp: COMP, layer: "Batch R", styles: [{ type: "drop_shadow", opacity: 40, distance: 10, size: 20 }, { type: "stroke", color: "white", size: 3, position: "inside" }] }, (d) => d.styles[0].params.opacity === 40 && d.styles[1].params.style === 2);
+  await step("arrange_layers", { comp: COMP, layers: ["Batch R"], operation: "align", align: ["left", "top"], margin: 50 }, (d) => Math.abs(d.layers[0].bounds.left - 50) < 1 && Math.abs(d.layers[0].bounds.top - 50) < 1);
+  await step("arrange_layers", { comp: COMP, layers: ["Batch T", "Batch R"], operation: "stagger", step: 0.25, start_time: 0 }, (d) => d.layers[0].inPoint === 0 && d.layers[1].inPoint === 0.25);
+  await step("arrange_layers", { comp: COMP, layers: ["Batch R"], operation: "fit", fit: "width" }, (d) => Math.abs(d.layers[0].bounds.width - 1280) < 2);
   // error handling
   await step("get_layer", { comp: COMP, layer: "Dott" }, (t) => /LAYER_NOT_FOUND/.test(t) && /Dot/.test(t), { expectError: true });
   await step("set_property", { comp: COMP, layer: "Dot", property: "Nonexistent Thing", value: 1 }, (t) => /PROPERTY_NOT_FOUND/.test(t), { expectError: true });
@@ -89,10 +112,15 @@ try {
   await step("set_layer", { comp: COMP, layer: "Ctrl", position: [0, 0] }, (t) => /HAS_KEYFRAMES/.test(t), { expectError: true });
   await step("undo", {}, (d) => d.undone === 1);
 } finally {
-  if (!keep) {
-    await step("manage_project_item", { operation: "delete", item: "__AEMCP_TEST_FOLDER__" });
+  if (!keep && startMaxId !== null) {
+    // Comps, folders and the solids' footage items (which deleting a comp leaves behind in the Solids folder).
+    await step("run_extendscript", {
+      code: `var gone = 0; for (var i = app.project.numItems; i >= 1; i--) { var it = app.project.item(i); if (it.id > ${startMaxId} && !(it instanceof FolderItem && it.numItems > 0)) { it.remove(); gone++; } }
+for (var j = app.project.numItems; j >= 1; j--) { var f = app.project.item(j); if (f.id > ${startMaxId} && f instanceof FolderItem && f.numItems === 0) { f.remove(); gone++; } }
+return gone;`,
+    }, (d) => d.result > 0);
     const left = await client.callTool({ name: "get_project", arguments: { search: "__AEMCP" } });
-    for (const it of JSON.parse(txt(left)).items) await step("manage_project_item", { operation: "delete", item: `id:${it.id}` });
+    check(JSON.parse(txt(left)).items.length === 0, "cleanup removed every test item");
   }
   await client.close();
 }

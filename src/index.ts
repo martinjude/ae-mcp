@@ -5,21 +5,20 @@ import { setClientName, startPresence } from "./bridge.js";
 import { runCli } from "./cli.js";
 import { getEngine } from "./engine.js";
 import { GUIDE, INSTRUCTIONS } from "./guide.js";
-import { SERVER_VERSION } from "./paths.js";
-import { createTools } from "./tools/create.js";
-import { animateTools, editTools } from "./tools/edit.js";
-import { inspectTools } from "./tools/inspect.js";
-import { projectTools } from "./tools/project.js";
+import { SERVER_NAME, SERVER_VERSION } from "./paths.js";
+import { registerPrompts } from "./prompts.js";
+import { allTools } from "./tools/index.js";
 import { registerTools } from "./tools/registry.js";
 
 async function main() {
-  if (runCli(process.argv.slice(2))) return;
+  if (await runCli(process.argv.slice(2))) return;
 
-  const server = new McpServer({ name: "after-effects", title: "Adobe After Effects", version: SERVER_VERSION }, { instructions: INSTRUCTIONS });
+  const server = new McpServer({ name: SERVER_NAME, title: "Adobe After Effects", version: SERVER_VERSION }, { instructions: INSTRUCTIONS });
 
   const disabled = new Set((process.env.AEMCP_DISABLE ?? "").split(",").map((s) => s.trim()).filter(Boolean));
   const readOnlyOnly = /^(1|true|yes)$/i.test(process.env.AEMCP_READONLY ?? "");
-  registerTools(server, [...inspectTools, ...createTools, ...editTools, ...animateTools, ...projectTools], { disabled, readOnlyOnly });
+  registerTools(server, allTools, { disabled, readOnlyOnly });
+  registerPrompts(server);
 
   server.registerResource(
     "guide",

@@ -2,8 +2,11 @@ import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync } from "
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
 import { connection, writeInstallInfo } from "./bridge.js";
+import { claudeStatus, linkClaude, resolveBin, unlinkClaude } from "./clients.js";
 import { getEngine } from "./engine.js";
-import { packageRoot, panelFile, panelVersionOf, paths, SERVER_VERSION } from "./paths.js";
+import { runLaunch } from "./launch.js";
+import { panelFile, panelVersionOf, paths, SERVER_NAME, SERVER_VERSION, serverSpec } from "./paths.js";
+import { BAD, DOT, OK } from "./term.js";
 
 const PANEL_NAME = basename(panelFile);
 
@@ -37,20 +40,21 @@ function installedPanelVersion(dir: string): string | null {
 }
 
 export function clientConfig(): string {
-  const node = process.execPath;
-  const server = join(packageRoot, "dist", "index.js");
+  const { command, args } = serverSpec();
   return [
-    "Claude Code:",
-    `  claude mcp add after-effects -- "${node}" "${server}"`,
+    "Claude Code (all folders):",
+    `  ae-mcp link      # or: claude mcp add --scope user ${SERVER_NAME} -- "${command}" "${args[0]}"`,
+    `  ae-mcp claude    # start Claude Code here with After Effects connected`,
     "",
     "Claude Desktop (Settings > Developer > Edit Config, claude_desktop_config.json):",
-    JSON.stringify({ mcpServers: { "after-effects": { command: node, args: [server] } } }, null, 2)
+    JSON.stringify({ mcpServers: { [SERVER_NAME]: { command, args } } }, null, 2)
       .split("\n")
       .map((l) => "  " + l)
       .join("\n"),
     "",
-    "Other MCP clients: stdio server, command above.",
-    "Optional env vars: AEMCP_DISABLE=scripting,render (hide tool groups), AEMCP_READONLY=1 (inspection tools only).",
+    `Other MCP clients: stdio server, command above. Ready-made config: ${paths.mcpConfig}`,
+    "Optional env vars: AEMCP_DISABLE=scripting,render (hide tool groups), AEMCP_READONLY=1 (inspection tools only),",
+    "AEMCP_PROJECT_CONTEXT=0 (don't create .claude folders next to projects).",
   ].join("\n");
 }
 
@@ -70,13 +74,13 @@ function cmdInstall(args: string[]) {
     try {
       mkdirSync(t.panelsDir, { recursive: true });
       copyFileSync(panelFile, join(t.panelsDir, PANEL_NAME));
-      console.log(`  ✓ ${t.name}${current ? (current === bundled ? " (reinstalled)" : ` (updated from v${current})`) : ""}`);
+      console.log(`  ${OK} ${t.name}${current ? (current === bundled ? " (reinstalled)" : ` (updated from v${current}; close and reopen the panel)`) : ""}`);
     } catch (e: any) {
       if (e?.code === "EACCES" || e?.code === "EPERM") {
         denied.push(t);
-        console.log(`  ✗ ${t.name}: permission denied${current ? ` (installed: v${current})` : ""}`);
+        console.log(`  ${BAD} ${t.name}: permission denied${current ? ` (installed: v${current})` : ""}`);
       } else {
-        console.log(`  ✗ ${t.name}: ${e?.message ?? e}`);
+        console.log(`  ${BAD} ${t.name}: ${e?.message ?? e}`);
       }
     }
   }
@@ -89,12 +93,13 @@ function cmdInstall(args: string[]) {
     }
     console.log(`or, inside After Effects: File > Scripts > Install ScriptUI Panel... and pick\n  ${panelFile}`);
   }
-  console.log("\nNext:");
-  console.log("  1. In After Effects: Preferences > Scripting & Expressions > enable 'Allow Scripts to Write Files and Access Network'.");
-  console.log("  2. Restart After Effects, then open Window > AE MCP Bridge.jsx (dock it anywhere).");
-  console.log("  3. Register the server with your MCP client:\n");
-  console.log(clientConfig().split("\n").map((l) => "     " + l).join("\n"));
 }
+
+const NEXT_STEPS = [
+  "  1. In After Effects: Preferences > Scripting & Expressions > enable 'Allow Scripts to Write Files and Access Network'.",
+  "  2. Restart After Effects, then open Window > AE MCP Bridge.jsx (dock it anywhere).",
+  "  3. Click Launch in the panel (or run `ae-mcp claude` in a terminal) to start Claude with After Effects connected.",
+];
 
 function scriptingPrefStatus(): string {
   const base = process.platform === "darwin" ? join(homedir(), "Library", "Preferences", "Adobe", "After Effects") : join(process.env.APPDATA ?? "", "Adobe", "After Effects");
@@ -110,15 +115,31 @@ function scriptingPrefStatus(): string {
   return "unknown (not set yet; enable it in Preferences > Scripting & Expressions)";
 }
 
+type Line = (ok: boolean | null, label: string, detail: string) => void;
+const line: Line = (ok, label, detail) => console.log(`  ${ok === null ? DOT : ok ? OK : BAD} ${label}: ${detail}`);
+
+function claudeLines() {
+  const st = claudeStatus();
+  line(!!st.bin, "Claude Code", st.bin ?? "not found (npm install -g @anthropic-ai/claude-code)");
+  if (!st.bin) return;
+  if (!st.user) line(false, "Linked", "not registered for all folders - run `ae-mcp link`");
+  else if (!st.user.nodeExists) line(false, "Linked", `user scope, but its Node (${st.user.entry.command}) no longer exists - run \`ae-mcp link\``);
+  else if (!st.user.current) line(null, "Linked", `user scope, pointing to another build (${st.user.entry.args?.[0]}) - run \`ae-mcp link\` to use this one`);
+  else line(true, "Linked", "user scope (every folder)");
+  const dupes = st.locals.filter((l) => l.aeMcp).length;
+  if (dupes) line(null, "Per-folder duplicates", `${dupes} - \`ae-mcp link\` removes them`);
+}
+
 function cmdDoctor() {
   const bundled = panelVersionOf(readFileSync(panelFile, "utf8"));
   const engine = getEngine();
   const conn = connection();
-  const line = (ok: boolean | null, label: string, detail: string) => console.log(`  ${ok === null ? "•" : ok ? "✓" : "✗"} ${label}: ${detail}`);
   console.log(`ae-mcp ${SERVER_VERSION} doctor\n`);
   line(true, "Node", process.version);
   line(true, "Bridge folder", paths.bridge);
   line(true, "Engine", `${engine.version} (hot-loaded by the panel)`);
+  const onPath = resolveBin("ae-mcp");
+  line(onPath ? true : null, "ae-mcp command", onPath ?? "not on PATH (optional: run `npm link` in the ae-mcp folder)");
   const installs = findAEInstalls();
   if (!installs.length) line(false, "After Effects", "no installation found");
   for (const i of installs) {
@@ -129,13 +150,93 @@ function cmdDoctor() {
   line(pref.startsWith("enabled") ? true : pref.startsWith("DISABLED") ? false : null, "Scripting file/network access", pref);
   line(conn.state === "connected" || conn.state === "busy", "Bridge", `${conn.state} - ${conn.message}${conn.fix ? `\n      fix: ${conn.fix}` : ""}`);
   if (conn.panel) line(null, "Panel", `v${conn.panel.panelVersion} in AE ${conn.panel.aeVersion}, project "${conn.panel.project}", ${conn.panel.processed} commands handled`);
+  claudeLines();
 }
 
-export function runCli(argv: string[]): boolean {
+function cmdSetup(args: string[]) {
+  cmdInstall(args);
+  console.log("");
+  linkClaude({ dryRun: args.includes("--dry-run") });
+  if (!resolveBin("ae-mcp")) console.log("\nTip: run `npm link` in this folder to get the `ae-mcp` command everywhere (e.g. `ae-mcp claude`).");
+  console.log("\nNext:");
+  console.log(NEXT_STEPS.join("\n"));
+}
+
+function cmdLink(args: string[], unlink: boolean) {
+  const target = args.find((a) => !a.startsWith("-")) ?? "claude";
+  if (target !== "claude" && target !== "all") {
+    console.error(`Unknown client "${target}". Supported: claude. For other clients see \`ae-mcp config\`.`);
+    process.exitCode = 2;
+    return;
+  }
+  writeInstallInfo();
+  const ok = unlink ? unlinkClaude({ dryRun: args.includes("--dry-run") }) : linkClaude({ dryRun: args.includes("--dry-run") });
+  if (!ok) process.exitCode = 1;
+}
+
+/** Shown when someone runs `ae-mcp` by hand: the bare command is the stdio server and would just wait. */
+function interactiveHint() {
+  const conn = connection();
+  const st = claudeStatus();
+  console.log(`ae-mcp ${SERVER_VERSION} - MCP server for Adobe After Effects\n`);
+  line(conn.state === "connected" || conn.state === "busy", "After Effects", `${conn.message}${conn.fix ? ` ${conn.fix}` : ""}`);
+  line(!!st.user, "Claude Code", st.bin ? (st.user ? "linked for all folders" : "not linked yet - run `ae-mcp link`") : "not installed");
+  console.log(`
+This command is the MCP server that clients start in the background; it doesn't do anything on its own.
+  ae-mcp claude     start Claude Code here with After Effects connected
+  ae-mcp help       all commands
+  ae-mcp serve      run the server in this terminal anyway (stdio)`);
+}
+
+export const HELP = `ae-mcp ${SERVER_VERSION} - MCP server for Adobe After Effects
+
+Usage:
+  ae-mcp setup         install the panel + register with Claude Code (one-time setup)
+  ae-mcp claude [...]  start Claude Code in this folder with After Effects connected
+                       (arguments after it go to claude, e.g. ae-mcp claude --continue)
+  ae-mcp launch <claude|custom> [--cwd DIR] [--aep FILE] [--new-window] [--dry-run] [-- args]
+                       start an assistant; --new-window opens a terminal window (used by the panel)
+  ae-mcp link          register the server with Claude Code for every folder (user scope) and
+                       remove per-folder duplicates;  ae-mcp unlink  removes it
+  ae-mcp install       install/update the AE MCP Bridge panel in every After Effects version found
+                       (--dir <ScriptUI Panels folder> to target a specific one)
+  ae-mcp doctor        diagnose the installation, the live connection and the Claude Code link
+  ae-mcp config        print client configuration snippets
+  ae-mcp serve         run the MCP server over stdio (what MCP clients launch; also the default)
+
+Settings for launching (optional): ${paths.config}
+  {"terminal": "iTerm", "customCommand": "my-agent --mcp-config {mcpConfig}", "workingDir": "~/Motion",
+   "projectContext": true}`;
+
+/** Handles CLI subcommands. Returns false when the process should run the MCP server. */
+export async function runCli(argv: string[]): Promise<boolean> {
   const [cmd, ...rest] = argv;
   switch (cmd) {
+    case undefined:
+      if (process.stdin.isTTY && process.stdout.isTTY) {
+        interactiveHint();
+        return true;
+      }
+      return false;
+    case "serve":
+      return false;
+    case "setup":
+      cmdSetup(rest);
+      return true;
     case "install":
       cmdInstall(rest);
+      console.log("\nNext:");
+      console.log(NEXT_STEPS.join("\n"));
+      return true;
+    case "link":
+    case "unlink":
+      cmdLink(rest, cmd === "unlink");
+      return true;
+    case "launch":
+      process.exitCode = await runLaunch(rest);
+      return true;
+    case "claude":
+      process.exitCode = await runLaunch(["claude", ...(rest.length ? ["--", ...rest] : [])]);
       return true;
     case "doctor":
       cmdDoctor();
@@ -150,16 +251,11 @@ export function runCli(argv: string[]): boolean {
     case "--help":
     case "-h":
     case "help":
-      console.log(`ae-mcp ${SERVER_VERSION} - MCP server for Adobe After Effects
-
-Usage:
-  ae-mcp            run the MCP server over stdio (what MCP clients launch)
-  ae-mcp install    install/update the AE MCP Bridge panel in every After Effects version found
-                    (--dir <ScriptUI Panels folder> to target a specific one)
-  ae-mcp doctor     diagnose the installation and the live connection
-  ae-mcp config     print client configuration snippets`);
+      console.log(HELP);
       return true;
     default:
-      return false;
+      console.error(`Unknown command "${cmd}".\n\n${HELP}`);
+      process.exitCode = 2;
+      return true;
   }
 }

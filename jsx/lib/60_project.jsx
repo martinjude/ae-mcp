@@ -147,3 +147,27 @@ L.register("run_extendscript", { undo: true }, function (a) {
     else result = eval(code);
     return { result: L.toPlain(result, a.depth || 3) };
 });
+
+/* Several frames in one request (contact sheet). Times are given, or `count` frames spread over the work area. */
+L.register("capture_frames", {}, function (a) {
+    var comp = L.findComp(a.comp), paths = a.output_paths, times = [], i;
+    if (!(paths instanceof Array) || !paths.length) throw L.err("BAD_VALUE", "output_paths missing (set by the server).");
+    if (a.times instanceof Array && a.times.length) {
+        for (i = 0; i < a.times.length; i++) times.push(L.toTime(a.times[i], comp, "times"));
+    } else {
+        var n = paths.length, start = comp.workAreaStart, last = comp.workAreaStart + comp.workAreaDuration - comp.frameDuration;
+        if (n === 1) times.push(start + (last - start) / 2);
+        else for (i = 0; i < n; i++) times.push(start + (last - start) * i / (n - 1));
+    }
+    if (times.length !== paths.length) throw L.err("BAD_VALUE", "times and output_paths differ in length.");
+    for (i = 0; i < times.length; i++) {
+        if (times[i] < 0 || times[i] > comp.duration) throw L.err("BAD_VALUE", "time " + L.round(times[i], 3) + " is outside the composition (0 - " + L.round(comp.duration, 3) + "s).");
+        times[i] = Math.round(times[i] / comp.frameDuration) * comp.frameDuration;
+        var f = new File(paths[i]);
+        if (f.exists) f.remove();
+        try { comp.saveFrameToPng(times[i], f); }
+        catch (e) { throw L.err("UNSUPPORTED", "This version of After Effects can't save frames from scripts: " + L.formatError(e).message); }
+        times[i] = L.round(times[i], 3);
+    }
+    return { comp: comp.name, times: times, width: comp.width, height: comp.height, bgColor: L.val(comp.bgColor) };
+});

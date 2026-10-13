@@ -2,6 +2,7 @@ import { z } from "zod";
 import { call, connection } from "../bridge.js";
 import { getEngine } from "../engine.js";
 import { paths, SERVER_VERSION } from "../paths.js";
+import { projectDirFor, readNotes, scheduleRefresh } from "../project-context.js";
 import { bool, comp, int, layer } from "../schemas.js";
 import { fail, ok, type ToolDef } from "./registry.js";
 
@@ -35,11 +36,38 @@ export const inspectTools: ToolDef[] = [
         if (ae?.language && !/^en/i.test(ae.language)) {
           notes.push(`After Effects runs in ${ae.language}: display names of properties and effects are localized. English names in this server's tools still work (they map to internal match names); for effect parameters use the matchName/path values returned by get_properties.`);
         }
-        return ok({ ...base, afterEffects: ae, notes: notes.length ? notes : undefined });
+        const aep: string | null = ae?.project?.path ?? null;
+        let projectNotes: string | undefined;
+        if (aep) {
+          // Keep <project folder>/.claude/CLAUDE.md current (in the background, throttled).
+          scheduleRefresh(aep);
+          const n = readNotes(aep);
+          if (n) projectNotes = n.length > 3000 ? n.slice(0, 3000) + "\n..." : n;
+        }
+        const ctxDir = aep ? projectDirFor(aep) : null;
+        return ok({
+          ...base,
+          afterEffects: ae,
+          notes: notes.length ? notes : undefined,
+          projectContext: ctxDir ? `${ctxDir}/.claude/CLAUDE.md (project memory; add conventions with project_notes)` : undefined,
+          projectNotes,
+        });
       } catch (e) {
         const r = fail(e);
         return { ...r, content: [{ type: "text", text: JSON.stringify(base, null, 1) }, ...r.content] };
       }
+    },
+  },
+  {
+    name: "get_selection",
+    title: "What is selected in After Effects",
+    category: "inspect",
+    readOnly: true,
+    description:
+      "See what the user has selected in After Effects: the active composition, current time and work area, selected layers, selected properties " +
+      "(with paths and values) and selected keyframes, plus selected Project panel items. Use it when the user says 'this layer', 'these keyframes' or 'the selection'.",
+    input: {
+      max_keyframes: int("Max selected keyframes listed per property (default 20).").optional(),
     },
   },
   {

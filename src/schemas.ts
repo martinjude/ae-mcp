@@ -6,7 +6,7 @@ import { z } from "zod";
  * The engine also coerces, so these only need to get values past schema validation.
  */
 
-const parseJsonish = (v: unknown) => {
+export const parseJsonish = (v: unknown) => {
   if (typeof v === "string" && /^\s*[\[{]/.test(v)) {
     try { return JSON.parse(v); } catch { return v; }
   }

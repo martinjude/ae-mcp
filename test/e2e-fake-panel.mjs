@@ -2,6 +2,7 @@
 // Runs in an isolated AEMCP_HOME, so it never touches a real After Effects session.
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
@@ -11,6 +12,13 @@ import { PNG } from "pngjs";
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const home = mkdtempSync(join(tmpdir(), "aemcp-test-"));
 const bridge = join(home, "bridge");
+const projDir = join(home, "Client Job");
+const aep = join(projDir, "Test.aep");
+mkdirSync(projDir, { recursive: true });
+let snapshotComps = [{ name: "Main", width: 1920, height: 1080, frameRate: 25, duration: 10, numLayers: 4, usedIn: 0 }];
+const snapshot = () => ({ aeVersion: "26.5x12", language: "fr_FR", project: { name: "Test.aep", path: aep, bitsPerChannel: 8, expressionEngine: "javascript-1.0", numItems: 3 },
+  comps: snapshotComps, numComps: snapshotComps.length, fonts: ["Inter-Bold"], colors: ["#FF5A1F", "#101820"], footage: { total: 1, kinds: { video: 1 } }, missing: [], renderQueue: [] });
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let failures = 0;
 const check = (cond, label) => { if (cond) console.log(`  ✓ ${label}`); else { failures++; console.error(`  ✗ ${label}`); } };
 const text = (r) => r.content.filter((c) => c.type === "text").map((c) => c.text).join("\n");
@@ -34,7 +42,17 @@ function startFakePanel() {
       seen.push(req);
       let resp;
       if (!existsSync(join(bridge, "engine", req.engineVersion + ".jsx"))) resp = { ok: false, error: { code: "ENGINE_MISSING", message: "no engine file" } };
-      else if (req.command === "status") resp = { ok: true, result: { aeVersion: "26.5x12", language: "fr_FR", project: { name: "Test.aep" }, compositions: ["Main"] } };
+      else if (req.command === "status") resp = { ok: true, result: { aeVersion: "26.5x12", language: "fr_FR", project: { name: "Test.aep", path: aep }, compositions: ["Main"] } };
+      else if (req.command === "project_snapshot") resp = { ok: true, result: snapshot() };
+      else if (req.command === "batch") resp = { ok: true, result: { ran: req.args.operations.length, total: req.args.operations.length, failed: 0, results: req.args.operations.map((o, i) => ({ index: i + 1, tool: o.command, ok: true, result: { echo: o.args } })) } };
+      else if (req.command === "capture_frames") {
+        for (const f of req.args.output_paths) {
+          const png = new PNG({ width: 400, height: 200 });
+          for (let i = 0; i < png.data.length; i += 4) { png.data[i] = 200; png.data[i + 3] = 255; }
+          writeFileSync(f, PNG.sync.write(png));
+        }
+        resp = { ok: true, result: { comp: "Main", times: req.args.output_paths.map((_, i) => i), width: 400, height: 200, bgColor: [0, 0, 0] } };
+      }
       else if (req.command === "get_layer") resp = { ok: false, error: { code: "LAYER_NOT_FOUND", message: "No layer 'Titel' in composition 'Main'.", hint: "Did you mean: Title? Layers: 1: Title | 2: BG" } };
       else if (req.command === "capture_frame") {
         const png = new PNG({ width: 400, height: 200 });
@@ -61,6 +79,11 @@ try {
   check(kf && kf.inputSchema.properties.keyframes && kf.inputSchema.required.includes("property"), "set_keyframes schema has keyframes + required property");
   const resources = await client.listResources();
   check(resources.resources.some((r) => r.uri === "ae-mcp://guide"), "exposes the guide resource");
+  check(["batch", "get_selection", "text_animator", "edit_keyframes", "edit_shape", "layer_styles", "arrange_layers", "project_notes"].every((n) => tools.some((t) => t.name === n)), "lists the new tools");
+  const { prompts } = await client.listPrompts();
+  check(["review_composition", "animate_title", "lower_third", "explain_project"].every((n) => prompts.some((p) => p.name === n)), `lists ${prompts.length} prompts`);
+  const pr = await client.getPrompt({ name: "animate_title", arguments: { text: "Hello" } });
+  check(/"Hello"/.test(pr.messages[0].content.text) && /text_animator/.test(pr.messages[0].content.text), "prompts render their arguments");
 
   console.log("\nWithout After Effects");
   let r = await client.callTool({ name: "ae_status", arguments: {} });
@@ -103,6 +126,36 @@ try {
   const sl = seen.find((q) => q.command === "set_layer");
   check(!r.isError && sl?.args.scale === 50, "uniform scale given as a string becomes a number");
 
+  console.log("\nBatch, contact sheet");
+  const before = seen.length;
+  r = await client.callTool({ name: "batch", arguments: { operations: [{ tool: "add_text_layer", args: { text: "A" } }, { tool: "nope", args: {} }, { tool: "capture_frame", args: {} }, { tool: "add_solid_layer", args: { color: 12 } }] } });
+  check(r.isError && /BAD_BATCH/.test(text(r)) && /"nope": unknown tool/.test(text(r)) && /can't run inside batch/.test(text(r)) && /#4 add_solid_layer/.test(text(r)) && seen.length === before, "invalid batch is rejected before anything runs");
+  r = await client.callTool({ name: "batch", arguments: { operations: '[{"tool":"create_composition","args":{"width":"1280","open":"false"}},{"tool":"set_layer","args":{"layer":"Title","scale":"50","bogus":1}}]' } });
+  const b = seen.find((q) => q.command === "batch");
+  check(!r.isError && b && b.args.operations[0].command === "create_composition" && b.args.operations[0].args.width === 1280 && b.args.operations[0].args.open === false && b.args.operations[1].args.scale === 50, "batch coerces each operation with its tool's schema");
+  check(/WARNING: #2 set_layer: ignored unknown argument\(s\) bogus/.test(text(r)), "batch reports unknown arguments");
+  r = await client.callTool({ name: "capture_frame", arguments: { frames: 4 } });
+  const sheet = r.content.find((c) => c.type === "image");
+  const sd = sheet && PNG.sync.read(Buffer.from(sheet.data, "base64"));
+  check(!r.isError && sd && sd.width === 806 && sd.height === 406 && /"cols":2/.test(text(r)), "capture_frame frames: 4 returns a 2x2 contact sheet");
+  check(readdirSync(join(bridge, "captures")).length === 0, "contact sheet frames are cleaned up");
+
+  console.log("\nProject context (.claude next to the .aep)");
+  const md = join(projDir, ".claude", "CLAUDE.md");
+  for (let i = 0; i < 40 && !existsSync(md); i++) await sleep(50); // ae_status refreshes it in the background
+  check(existsSync(md) && /Main \| 1920x1080 \| 25 \| 10s/.test(readFileSync(md, "utf8")) && /Inter-Bold/.test(readFileSync(md, "utf8")), "ae_status creates .claude/CLAUDE.md with a snapshot");
+  const settings = JSON.parse(readFileSync(join(projDir, ".claude", "settings.json"), "utf8"));
+  check(settings.permissions.allow.includes("mcp__after-effects") && settings.permissions.ask.includes("mcp__after-effects__run_extendscript") && settings.permissions.ask.includes("mcp__after-effects__project_file"), "settings.json pre-approves the server, risky tools still ask");
+  check(existsSync(join(projDir, ".claude", "skills", "after-effects", "SKILL.md")), "the cookbook is installed as a project skill");
+  r = await client.callTool({ name: "project_notes", arguments: { operation: "add_note", text: "Titles use Inter Bold, white." } });
+  check(!r.isError && /Titles use Inter Bold/.test(readFileSync(md, "utf8")), "project_notes add_note appends a note");
+  snapshotComps = [...snapshotComps, { name: "Outro", width: 1080, height: 1920, frameRate: 30, duration: 5, numLayers: 2, usedIn: 0 }];
+  r = await client.callTool({ name: "project_notes", arguments: { operation: "refresh" } });
+  const after = readFileSync(md, "utf8");
+  check(!r.isError && /Outro \| 1080x1920/.test(after) && /Titles use Inter Bold/.test(after) && after.split("ae-mcp:begin snapshot").length === 2, "refresh rewrites only the snapshot block and keeps notes");
+  r = await client.callTool({ name: "ae_status", arguments: {} });
+  check(/projectNotes/.test(text(r)) && /Inter Bold, white/.test(text(r)), "ae_status returns the project notes");
+
   check(seen.every((q) => q.protocol === 1 && /^[0-9a-f]{12}$/.test(q.engineVersion)), "every request names protocol + engine version");
   check(readdirSync(join(bridge, "requests")).length === 0 && readdirSync(join(bridge, "responses")).length === 0, "request/response files are cleaned up");
 } catch (e) {
@@ -111,8 +164,20 @@ try {
 } finally {
   clearInterval(panelTimer);
   await client.close().catch(() => {});
-  rmSync(home, { recursive: true, force: true });
 }
+
+/* ---------------- CLI (no After Effects needed) ---------------- */
+console.log("\nCLI");
+const cli = (...args) => spawnSync(process.execPath, [join(root, "dist", "index.js"), ...args], { encoding: "utf8", env: { ...process.env, AEMCP_HOME: home } });
+mkdirSync(home, { recursive: true });
+let out = cli("launch", "claude", "--new-window", "--dry-run", "--cwd", projDir);
+check(out.status === 0 && out.stdout.includes(`cd '${projDir}'`) && /--allowedTools \S*mcp__after-effects__batch/.test(out.stdout) && !/run_extendscript/.test(out.stdout), "launch script cds into the project and pre-approves safe tools only");
+check(/claude --version|BIN=|command -v claude/.test(out.stdout), "launch script checks that claude is installed");
+out = cli("launch", "nope");
+check(out.status === 2 && /Unknown assistant/.test(out.stderr), "launch rejects unknown assistants");
+out = cli("help");
+check(out.status === 0 && /ae-mcp link/.test(out.stdout) && /ae-mcp claude/.test(out.stdout), "help lists link and claude");
+rmSync(home, { recursive: true, force: true });
 
 if (failures) { console.error(`\n${failures} check(s) failed`); process.exit(1); }
 console.log("\nAll end-to-end checks passed.");

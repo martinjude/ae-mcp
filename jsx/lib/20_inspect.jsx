@@ -249,3 +249,45 @@ L.register("list_fonts", {}, function (a) {
     }
     return { families: out, note: "Use a postScriptName as `font`." };
 });
+
+L.register("get_selection", {}, function (a) {
+    var p = app.project, ai = p.activeItem, o = {}, i, k;
+    var items = L.safe(function () { return p.selection; }, []) || [];
+    if (items.length) {
+        o.selectedItems = [];
+        for (i = 0; i < items.length && i < 50; i++) o.selectedItems.push(L.itemSummary(items[i]));
+    }
+    if (!(ai && ai instanceof CompItem)) {
+        o.activeComp = null;
+        o.note = "No composition is active in the viewer, so there are no selected layers or keyframes.";
+        return o;
+    }
+    o.activeComp = ai.name;
+    o.currentTime = L.round(ai.time, 3);
+    o.workArea = { start: L.round(ai.workAreaStart, 3), duration: L.round(ai.workAreaDuration, 3) };
+    var sl = ai.selectedLayers;
+    o.selectedLayers = [];
+    for (i = 0; i < sl.length; i++) o.selectedLayers.push(L.layerSummary(sl[i]));
+    var sp = ai.selectedProperties, props = [], maxKeys = a.max_keyframes || 20;
+    for (i = 0; i < sp.length && props.length < 60; i++) {
+        var q = sp[i], lyr = L.safe(function () { return q.propertyGroup(q.propertyDepth); }, null);
+        if (q.propertyType !== PropertyType.PROPERTY) {
+            props.push({ layer: lyr ? lyr.name : null, path: L.propPath(q), name: q.name, group: true });
+            continue;
+        }
+        var info = L.propInfo(q, true);
+        info.layer = lyr ? lyr.name : null;
+        var keys = L.safe(function () { return q.selectedKeys; }, []) || [];
+        if (keys.length) {
+            info.selectedKeys = [];
+            for (k = 0; k < keys.length && k < maxKeys; k++) {
+                info.selectedKeys.push({ index: keys[k], time: L.round(q.keyTime(keys[k]), 3), value: L.val(q.keyValue(keys[k])) });
+            }
+        }
+        props.push(info);
+    }
+    o.selectedProperties = props;
+    if (!sl.length && !props.length) o.note = "Nothing is selected in '" + ai.name + "'. Tools default to the active composition; pass `layer` explicitly.";
+    else o.tip = "Tools use the selected layer when `layer` is omitted; edit_keyframes without `property` edits the selected keyframes.";
+    return o;
+});
