@@ -11,17 +11,28 @@
  * dialogs restart it too.
  *
  * This panel is deliberately thin and version-agnostic. It only moves JSON requests and responses
- * through a folder and shows connection status. All After Effects logic (the "engine") ships with the
- * MCP server and is hot-loaded from the bridge folder, so updating the server updates the AE side
- * without reinstalling this panel. Keep this file ES3 and ASCII-only.
+ * through a folder and shows connection status and what Claude is doing (from the server's presence
+ * files and the Claude Code hooks of launched sessions), with an 8-bit robot. All After Effects logic
+ * (the "engine") and the robot's frames ship with the MCP server and are hot-loaded from the bridge
+ * folder, so updating the server updates the AE side without reinstalling this panel.
+ * Keep this file ES3 and ASCII-only.
  */
 (function (thisObj) {
-    var PANEL_VERSION = "0.3.0";
+    var PANEL_VERSION = "0.4.0";
     var PROTOCOL = 1;
     var TICK_MS = 150;
     var HEARTBEAT_MS = 1000;
     var CLIENT_STALE_MS = 10000;
     var MAX_LOG = 80;
+    /* Activity display: how long a finished command shows as "editing", how long after the last command a
+     * session without hooks still counts as working, how long errors and "done" stay up. */
+    var SHOW_CMD_MS = 1500;
+    var THINK_MS = 20000;
+    var OOPS_MS = 4000;
+    var DONE_MS = 5000;
+    var SESSION_STALE_MS = 30 * 60 * 1000;
+    /* Longest a tick may keep After Effects busy with queued requests before letting the user act. */
+    var TICK_BUDGET_MS = 1000;
     var SETTINGS = "AE MCP Bridge";
     var IS_WIN = $.os.indexOf("Windows") >= 0;
     var ASSISTANTS = [{ id: "claude", label: "Claude Code" }, { id: "custom", label: "Custom command" }];
@@ -186,6 +197,20 @@
         return out;
     }
 
+    /* Claude Code sessions reported by the hooks ae-mcp installs in launched sessions. */
+    function readSessions() {
+        var folder = new Folder(BRIDGE + "/sessions");
+        if (!folder.exists) return [];
+        var files = folder.getFiles("*.json"), out = [], t = now();
+        for (var i = 0; i < files.length; i++) {
+            try {
+                var o = parse(readText(files[i].fsName));
+                if (o && t - o.time < 12 * 3600 * 1000) out.push(o);
+            } catch (e) { /* partial file; next tick */ }
+        }
+        return out;
+    }
+
     function log(msg) {
         var d = new Date();
         var ts = ("0" + d.getHours()).slice(-2) + ":" + ("0" + d.getMinutes()).slice(-2) + ":" + ("0" + d.getSeconds()).slice(-2);
@@ -232,8 +257,8 @@
                     "Run `ae-mcp install` to update the panel, then close and reopen it in After Effects.");
             }
             ensureEngine(req.engineVersion);
-            heartbeat({ command: req.command, since: t0 });
-            setStatus("busy", "Running " + req.command + "...");
+            heartbeat({ command: req.command, label: req.label || null, since: t0 });
+            setStatus("busy", "Claude: " + (req.label || req.command) + "...");
             resp = { id: id, ok: true, result: B.lib.dispatch(req.command, req.args || {}) };
         } catch (e) {
             resp = { id: id, ok: false, error: formatError(e) };
@@ -245,9 +270,10 @@
         writeText(RES + "/" + id + ".json", json);
         work.remove();
         B.processed++;
-        var cmd = req ? req.command : "?";
-        B.last = { command: cmd, ok: resp.ok, ms: resp.durationMs, time: now() };
-        log((resp.ok ? "OK   " : "FAIL ") + cmd + " (" + resp.durationMs + " ms)" + (resp.ok ? "" : " - " + resp.error.message));
+        var cmd = req ? req.command : "?", label = (req && req.label) || cmd;
+        B.last = { command: cmd, label: label, kind: (req && req.kind) || "edit", ok: resp.ok, ms: resp.durationMs, time: now(), error: resp.ok ? null : resp.error.message };
+        try { if (G.AEMCP_STATE && G.AEMCP_STATE.lastCompName) B.lastComp = G.AEMCP_STATE.lastCompName; } catch (e3) { /* engine state */ }
+        log((resp.ok ? "OK   " : "FAIL ") + label + " (" + resp.durationMs + " ms)" + (resp.ok ? "" : " - " + resp.error.message));
         heartbeat(null);
         refreshUI();
     }
@@ -263,6 +289,8 @@
                 armWatchdog();
                 heartbeat(null);
                 B.clients = readClients();
+                B.sessions = readSessions();
+                if (t - (B.spritesCheckedAt || 0) > 30000) { B.spritesCheckedAt = t; loadSprites(); }
                 refreshUI();
             }
             var files = new Folder(REQ).getFiles("*.json");
@@ -270,9 +298,10 @@
                 files.sort(byName);
                 for (var i = 0; i < files.length; i++) {
                     processRequest(files[i]);
-                    if (now() - t > 3000) break; // let After Effects breathe
+                    if (now() - t > TICK_BUDGET_MS) break; // let the user act between commands
                 }
             }
+            animate();
         } catch (e) {
             log("Bridge error: " + e);
         } finally {
@@ -303,8 +332,22 @@
         if (wasStale) {
             B.resumes = (B.resumes || 0) + 1;
             log("Resumed after After Effects paused scripts (" + why + ")");
+            healUI();
         }
         return wasStale ? "restarted" : "alive";
+    }
+
+    /* After a modal window (Save a Copy, alerts...) ScriptUI panels can come back disabled or with a
+     * stale layout; make the panel clickable again and redraw it. */
+    function healUI() {
+        if (!B.ui) return;
+        try {
+            B.ui.win.enabled = true;
+            B.ui.win.layout.layout(true);
+            B.ui.win.layout.resize();
+            B.spriteShown = null;
+            refreshUI();
+        } catch (e) { B.ui = null; }
     }
 
     G.AEMCP_watchdog = function () { if (B.running && stale()) restartLoop("watchdog"); };
@@ -331,6 +374,7 @@
         armWatchdog();
         heartbeat(null);
         B.clients = readClients();
+        B.sessions = readSessions();
         log("Bridge started (panel " + PANEL_VERSION + ", After Effects " + app.version + ")");
         refreshUI();
     }
@@ -539,12 +583,23 @@
         try { ctrl.graphics.foregroundColor = ctrl.graphics.newPen(ctrl.graphics.PenType.SOLID_COLOR, rgb, 1); } catch (e) { /* headless */ }
     }
 
+    /* Only touch controls whose content changed: every assignment makes ScriptUI redraw. */
+    function setText(ctrl, text) {
+        if (ctrl.text !== text) ctrl.text = text;
+    }
+
+    function setColor(ctrl, kind) {
+        if (ctrl.aemcpColor === kind) return;
+        paint(ctrl, COLORS[kind]);
+        ctrl.aemcpColor = kind;
+    }
+
     function setStatus(kind, text) {
         if (!B.ui) return;
         try {
-            paint(B.ui.dot, COLORS[kind]);
-            paint(B.ui.status, COLORS[kind]);
-            B.ui.status.text = text;
+            setColor(B.ui.dot, kind);
+            setColor(B.ui.status, kind);
+            setText(B.ui.status, text);
         } catch (e) { B.ui = null; }
     }
 
@@ -553,26 +608,147 @@
         return s < 60 ? s + "s ago" : Math.round(s / 60) + " min ago";
     }
 
+    function span(ms) {
+        var s = Math.round(ms / 1000);
+        return s < 60 ? s + "s" : Math.floor(s / 60) + "m " + ("0" + (s % 60)).slice(-2) + "s";
+    }
+
+    /* The preference only changes in Preferences; reading it every second costs for nothing. */
+    function allowedCached() {
+        if (B.allowedAt === undefined || now() - B.allowedAt > 30000 || B.writeFailed) {
+            B.allowed = scriptingAllowed();
+            B.allowedAt = now();
+        }
+        return B.allowed;
+    }
+
+    /* What Claude is doing and what the user should do: {sprite, line, hint, color}. Sources: this
+     * panel's last command, the servers' presence files (command in flight, last call) and the Claude
+     * Code sessions' hook files (turn in progress, waiting for the user, done). */
+    function activityView() {
+        var t = now(), i, c, s;
+        if (!B.running) return { sprite: "off", line: "Bridge stopped.", hint: "Click Start so Claude can work in After Effects.", color: "off" };
+        if (B.writeFailed || B.allowed === false) return { sprite: "oops", line: "After Effects can't write files.", hint: "Enable Preferences > Scripting & Expressions > Allow Scripts to Write Files and Access Network.", color: "bad" };
+        if (!B.clients || !B.clients.length) return { sprite: "sleep", line: "Claude is not connected.", hint: "Click Launch to open " + ASSISTANTS[assistantIndex()].label + " in this project's folder.", color: "wait" };
+        var srvLast = null;
+        for (i = 0; i < B.clients.length; i++) {
+            c = B.clients[i];
+            if (c.lastCall && (!srvLast || c.lastCall.at > srvLast.at)) srvLast = c.lastCall;
+        }
+        var working = null, waiting = null, done = null, sessions = B.sessions || [];
+        for (i = 0; i < sessions.length; i++) {
+            s = sessions[i];
+            if (s.state === "waiting" && t - s.time < SESSION_STALE_MS) { if (!waiting || s.since > waiting.since) waiting = s; }
+            else if (s.state === "working" && t - s.time < SESSION_STALE_MS) { if (!working || s.since > working.since) working = s; }
+            else if (s.state === "idle" && s.finishedAt && t - s.finishedAt < DONE_MS) done = s;
+        }
+        var last = B.last, lastAt = Math.max(last ? last.time : 0, srvLast ? srvLast.at : 0);
+        if (last && !last.label) last.label = last.command; // set by an older panel before a reinstall
+        var lastLabel = srvLast && (!last || srvLast.at > last.time + 2000) ? srvLast.label : (last ? last.label : null);
+        var where = B.lastComp ? " \"" + B.lastComp + "\"" : " the project";
+        if (last && !last.ok && t - last.time < OOPS_MS) {
+            return { sprite: "oops", line: "Claude: " + last.label + " - failed.", hint: (last.error ? String(last.error).substr(0, 120) + " " : "") + "Claude usually fixes this by itself.", color: "bad" };
+        }
+        if (waiting && (!srvLast || srvLast.at < waiting.since)) {
+            return { sprite: "alert", line: "Claude needs you in the terminal" + (waiting.message ? ": " + waiting.message : "."), hint: "Answer or approve there. Meanwhile After Effects is yours.", color: "wait" };
+        }
+        if (last && t - last.time < SHOW_CMD_MS) {
+            if (last.kind === "inspect") return { sprite: "look", line: "Claude: " + last.label, hint: "Claude is looking at" + where + ".", color: "busy" };
+            return { sprite: "act", line: "Claude: " + last.label, hint: "Claude is editing" + where + ": hands off for a moment.", color: "busy" };
+        }
+        var hooks = sessions.length > 0;
+        if (working || waiting || (!hooks && lastAt && t - lastAt < THINK_MS)) {
+            var started = working ? (working.turnStartedAt || working.since) : null;
+            return {
+                sprite: "think",
+                line: "Claude is working" + (started ? " (" + span(t - started) + ")" : "") + (lastLabel ? " - last: " + lastLabel + ", " + ago(t - lastAt) : "") + ".",
+                hint: "It may change" + where + " any second: avoid editing it until Claude is done (other comps are fine).",
+                color: "busy"
+            };
+        }
+        if (done) return { sprite: "happy", line: "Claude is done.", hint: "Your turn: After Effects is all yours.", color: "ok" };
+        return { sprite: "idle", line: "Claude is idle.", hint: "Ask in the terminal. You're free to work in After Effects.", color: "ok" };
+    }
+
+    /* ------------------------------------------------------------ 8-bit robot */
+
+    /* Frames and timing come from the server (bridge/sprites/manifest.json). */
+    function loadSprites() {
+        var m = null;
+        try { m = parse(readText(BRIDGE + "/sprites/manifest.json")); } catch (e) { m = null; }
+        if (!m || !m.states) return false;
+        if (B.spriteDef && B.spriteDef.version === m.version && B.spriteImgs) { ensureSpriteControl(); return true; }
+        var imgs = {}, st, i, f;
+        try {
+            for (st in m.states) {
+                if (!m.states.hasOwnProperty(st)) continue;
+                for (i = 0; i < m.states[st].frames.length; i++) {
+                    f = m.states[st].frames[i];
+                    if (!imgs[f]) imgs[f] = ScriptUI.newImage(BRIDGE + "/sprites/" + f);
+                }
+            }
+        } catch (e2) { return false; }
+        B.spriteDef = m;
+        B.spriteImgs = imgs;
+        B.spriteShown = null;
+        ensureSpriteControl();
+        return true;
+    }
+
+    function ensureSpriteControl() {
+        var ui = B.ui;
+        if (!ui || ui.sprite || !B.spriteImgs || !B.spriteDef) return;
+        try {
+            var first = B.spriteDef.states.idle ? B.spriteDef.states.idle.frames[0] : null;
+            if (!first || !B.spriteImgs[first]) return;
+            ui.sprite = ui.spriteHost.add("image", undefined, B.spriteImgs[first]);
+            ui.sprite.helpTip = "What Claude is doing";
+            B.spriteShown = first;
+            ui.win.layout.layout(true);
+            ui.win.layout.resize();
+        } catch (e) { /* no images in this ScriptUI */ }
+    }
+
+    function spritesOn() { return getSetting("animate", "true") === "true"; }
+
+    /* Show the frame of the current state for this moment (frame 0 when animations are off). */
+    function animate() {
+        var ui = B.ui;
+        if (!ui || !ui.sprite || !B.spriteDef) return;
+        var def = B.spriteDef.states[(B.view && B.view.sprite) || "idle"] || B.spriteDef.states.idle;
+        if (!def) return;
+        var idx = B.animOn === false ? 0 : Math.floor(now() / def.ms) % def.frames.length;
+        var f = def.frames[idx];
+        if (f === B.spriteShown || !B.spriteImgs[f]) return;
+        try { ui.sprite.image = B.spriteImgs[f]; B.spriteShown = f; } catch (e) { B.ui = null; }
+    }
+
     function refreshUI() {
         var ui = B.ui;
         if (!ui) return;
         try {
-            var allowed = scriptingAllowed();
+            var allowed = allowedCached();
             if (B.writeFailed || allowed === false) {
                 setStatus("bad", "Can't write files. Enable Preferences > Scripting & Expressions > Allow Scripts to Write Files and Access Network.");
             } else if (!B.running) {
                 setStatus("off", "Bridge stopped. Click Start.");
             } else if (!B.clients.length) {
-                setStatus("wait", "Waiting for an MCP client. Click Launch to open " + ASSISTANTS[assistantIndex()].label + " connected to After Effects.");
+                setStatus("wait", "Waiting for an MCP client.");
             } else {
                 var names = [];
                 for (var i = 0; i < B.clients.length; i++) names.push((B.clients[i].client || "MCP client") + (B.clients[i].serverVersion ? " (server " + B.clients[i].serverVersion + ")" : ""));
                 setStatus("ok", "Connected: " + names.join(", "));
             }
-            ui.bridgeLine.text = "Bridge: " + (B.running ? "running" : "stopped") + "   |   Panel " + PANEL_VERSION + "   |   AE " + app.version;
-            ui.engineLine.text = "Engine: " + (B.libVersion ? B.libVersion : "not loaded yet (loads on first command)") + "   |   " + B.processed + " cmds, " + B.errors + " errors";
-            ui.lastLine.text = B.last ? "Last: " + B.last.command + " " + (B.last.ok ? "ok" : "FAILED") + " (" + B.last.ms + " ms, " + ago(now() - B.last.time) + ")" : "Last: -";
-            ui.toggle.text = B.running ? "Stop" : (launchOnStart() ? "Start + Launch" : "Start");
+            var v = activityView();
+            B.view = v;
+            setText(ui.activity, v.line);
+            setText(ui.hint, v.hint);
+            setColor(ui.hint, v.color);
+            setText(ui.bridgeLine, "Bridge: " + (B.running ? "running" : "stopped") + "   |   Panel " + PANEL_VERSION + "   |   AE " + app.version);
+            setText(ui.engineLine, "Engine: " + (B.libVersion ? B.libVersion : "not loaded yet (loads on first command)") + "   |   " + B.processed + " cmds, " + B.errors + " errors");
+            setText(ui.lastLine, B.last ? "Last: " + (B.last.label || B.last.command) + " - " + (B.last.ok ? "ok" : "FAILED") + " (" + B.last.ms + " ms, " + ago(now() - B.last.time) + ")" : "Last: -");
+            setText(ui.toggle, B.running ? "Stop" : (launchOnStart() ? "Start + Launch" : "Start"));
+            animate();
             syncProject();
         } catch (e) {
             B.ui = null;
@@ -662,14 +838,34 @@
 
         var head = w.add("group");
         head.orientation = "row";
-        head.alignChildren = ["left", "center"];
-        var dot = head.add("statictext", undefined, "\u25CF");
-        var title = head.add("statictext", undefined, "AE MCP Bridge");
+        head.alignChildren = ["left", "top"];
+        head.alignment = ["fill", "top"];
+        var spriteHost = head.add("group");
+        spriteHost.preferredSize = [60, 48];
+        spriteHost.margins = 0;
+        var hcol = head.add("group");
+        hcol.orientation = "column";
+        hcol.alignChildren = ["fill", "top"];
+        hcol.alignment = ["fill", "top"];
+        hcol.spacing = 2;
+        var trow = hcol.add("group");
+        trow.orientation = "row";
+        trow.alignChildren = ["left", "center"];
+        var dot = trow.add("statictext", undefined, "\u25CF");
+        var title = trow.add("statictext", undefined, "AE MCP Bridge");
         try { title.graphics.font = ScriptUI.newFont(title.graphics.font.name, "BOLD", title.graphics.font.size); } catch (e) { /* default font */ }
-
-        var status = w.add("statictext", undefined, "", { multiline: true });
-        status.preferredSize = [280, 36];
+        var status = hcol.add("statictext", undefined, "", { multiline: true });
+        status.preferredSize = [210, 30];
         status.alignment = ["fill", "top"];
+
+        // What Claude is doing, and whether to keep your hands off After Effects.
+        var activity = w.add("statictext", undefined, "", { multiline: true });
+        activity.preferredSize = [280, 30];
+        activity.alignment = ["fill", "top"];
+        try { activity.graphics.font = ScriptUI.newFont(activity.graphics.font.name, "BOLD", activity.graphics.font.size); } catch (e4) { /* default font */ }
+        var hint = w.add("statictext", undefined, "", { multiline: true });
+        hint.preferredSize = [280, 30];
+        hint.alignment = ["fill", "top"];
 
         var bridgeLine = w.add("statictext", undefined, "");
         var engineLine = w.add("statictext", undefined, "");
@@ -695,8 +891,15 @@
         var perm = pg.add("dropdownlist", undefined, plabels);
         var briefBtn = pg.add("button", undefined, "Brief...");
         briefBtn.helpTip = "Describe the project's style, rhythm, brand and anything Claude should know.";
-        var auto = w.add("checkbox", undefined, "Start also launches the assistant");
+        var opts = w.add("group");
+        opts.orientation = "row";
+        opts.alignChildren = ["left", "center"];
+        var auto = opts.add("checkbox", undefined, "Start also launches the assistant");
         auto.value = launchOnStart();
+        var anim = opts.add("checkbox", undefined, "Animate");
+        anim.value = spritesOn();
+        anim.helpTip = "Animate the robot that shows what Claude is doing (off: still frames).";
+        B.animOn = anim.value;
 
         var btns = w.add("group");
         btns.orientation = "row";
@@ -718,6 +921,7 @@
             refreshUI();
         };
         auto.onClick = function () { saveSetting("launchOnStart", auto.value ? "true" : "false"); refreshUI(); };
+        anim.onClick = function () { saveSetting("animate", anim.value ? "true" : "false"); B.animOn = anim.value; B.spriteShown = null; animate(); };
         launch.onClick = launchAssistant;
         perm.onChange = function () { if (!B.permGuard && perm.selection) setPermMode(PERMS[perm.selection.index].id); };
         briefBtn.onClick = showBrief;
@@ -727,8 +931,10 @@
         setup.onClick = showSetup;
         folder.onClick = function () { ensureFolders(); new Folder(BRIDGE).execute(); };
 
-        B.ui = { win: w, dot: dot, status: status, bridgeLine: bridgeLine, engineLine: engineLine, lastLine: lastLine, toggle: toggle, logBox: logBox, perm: perm, briefBtn: briefBtn };
+        B.ui = { win: w, dot: dot, status: status, activity: activity, hint: hint, spriteHost: spriteHost, sprite: null, bridgeLine: bridgeLine, engineLine: engineLine, lastLine: lastLine, toggle: toggle, logBox: logBox, perm: perm, briefBtn: briefBtn };
         B.uiProject = null;
+        B.spriteShown = null;
+        if (!loadSprites()) ensureSpriteControl();
         if (w instanceof Window) w.onActivate = function () { reviveIfStale("panel"); };
         w.onResizing = w.onResize = function () { this.layout.resize(); };
         w.onClose = function () { B.ui = null; };

@@ -16,8 +16,10 @@ const projDir = join(home, "Client Job");
 const aep = join(projDir, "Test.aep");
 mkdirSync(projDir, { recursive: true });
 let snapshotComps = [{ name: "Main", width: 1920, height: 1080, frameRate: 25, duration: 10, numLayers: 4, usedIn: 0 }];
+const motionRefs = [{ comp: "Motion References", layers: [{ layer: "Click", animates: ["scale"], from: 0, to: 0.28, note: "UI button press" }] }];
 const snapshot = () => ({ aeVersion: "26.5x12", language: "fr_FR", project: { name: "Test.aep", path: aep, bitsPerChannel: 8, expressionEngine: "javascript-1.0", numItems: 3 },
-  comps: snapshotComps, numComps: snapshotComps.length, fonts: ["Inter-Bold"], colors: ["#FF5A1F", "#101820"], footage: { total: 1, kinds: { video: 1 } }, missing: [], renderQueue: [] });
+  comps: snapshotComps, numComps: snapshotComps.length, fonts: ["Inter-Bold"], colors: ["#FF5A1F", "#101820"], footage: { total: 1, kinds: { video: 1 } }, missing: [], renderQueue: [],
+  motionReferences: motionRefs });
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let failures = 0;
 const check = (cond, label) => { if (cond) console.log(`  ✓ ${label}`); else { failures++; console.error(`  ✗ ${label}`); } };
@@ -25,6 +27,7 @@ const text = (r) => r.content.filter((c) => c.type === "text").map((c) => c.text
 
 /* ---------------- fake panel ---------------- */
 const seen = [];
+const activitySeen = []; // what the server's presence file said while each request was being handled
 let panelTimer = null;
 let paused = false; // like After Effects after a save: the panel says running but its loop stopped
 const reviveFlag = join(home, "revived.flag");
@@ -49,9 +52,12 @@ function startFakePanel() {
       const req = JSON.parse(readFileSync(work, "utf8"));
       unlinkSync(work);
       seen.push(req);
+      for (const sf of readdirSync(join(bridge, "servers"))) {
+        try { const pres = JSON.parse(readFileSync(join(bridge, "servers", sf), "utf8")); if (pres.activity) activitySeen.push(pres.activity); } catch { /* being written */ }
+      }
       let resp;
       if (!existsSync(join(bridge, "engine", req.engineVersion + ".jsx"))) resp = { ok: false, error: { code: "ENGINE_MISSING", message: "no engine file" } };
-      else if (req.command === "status") resp = { ok: true, result: { aeVersion: "26.5x12", language: "fr_FR", project: { name: "Test.aep", path: aep }, compositions: ["Main"] } };
+      else if (req.command === "status") resp = { ok: true, result: { aeVersion: "26.5x12", language: "fr_FR", project: { name: "Test.aep", path: aep }, compositions: ["Main"], motionReferences: motionRefs } };
       else if (req.command === "project_snapshot") resp = { ok: true, result: snapshot() };
       else if (req.command === "batch") resp = { ok: true, result: { ran: req.args.operations.length, total: req.args.operations.length, failed: 0, results: req.args.operations.map((o, i) => ({ index: i + 1, tool: o.command, ok: true, result: { echo: o.args } })) } };
       else if (req.command === "capture_frames") {
@@ -89,9 +95,16 @@ try {
   check(kf && kf.inputSchema.properties.keyframes && kf.inputSchema.required.includes("property"), "set_keyframes schema has keyframes + required property");
   const resources = await client.listResources();
   check(resources.resources.some((r) => r.uri === "ae-mcp://guide"), "exposes the guide resource");
-  check(["batch", "get_selection", "text_animator", "edit_keyframes", "edit_shape", "layer_styles", "arrange_layers", "project_notes"].every((n) => tools.some((t) => t.name === n)), "lists the new tools");
+  check(["batch", "get_selection", "text_animator", "edit_keyframes", "edit_shape", "layer_styles", "arrange_layers", "project_notes", "copy_animation"].every((n) => tools.some((t) => t.name === n)), "lists the new tools");
+  const tool = (n) => tools.find((t) => t.name === n);
+  check(tool("layer_operation").inputSchema.properties.operation.enum.includes("trim_to_visible") && tool("edit_keyframes").inputSchema.properties.snap_to_frames && tool("quick_animate").inputSchema.properties.trim_layer, "trim_to_visible, snap_to_frames and trim_layer are exposed");
+  check(tool("copy_animation").inputSchema.required.includes("from_layer") && tool("copy_animation").inputSchema.properties.rest, "copy_animation needs from_layer and has rest/stagger options");
+  const instr = client.getInstructions() ?? "";
+  check(/frame grid/.test(instr) && /trim_to_visible/.test(instr) && /Motion References/.test(instr) && /keep working in After Effects/.test(instr), "instructions cover frames, trimming, motion references and working alongside the user");
   const { prompts } = await client.listPrompts();
-  check(["review_composition", "animate_title", "lower_third", "explain_project"].every((n) => prompts.some((p) => p.name === n)), `lists ${prompts.length} prompts`);
+  check(["review_composition", "animate_title", "lower_third", "explain_project", "motion_references"].every((n) => prompts.some((p) => p.name === n)), `lists ${prompts.length} prompts`);
+  const mr = await client.getPrompt({ name: "motion_references", arguments: { motions: "Click, Swipe" } });
+  check(/"Click", "Swipe"/.test(mr.messages[0].content.text) && /Don't animate them yourself/.test(mr.messages[0].content.text), "motion_references prompt lists the motions to prepare");
   const pr = await client.getPrompt({ name: "animate_title", arguments: { text: "Hello" } });
   check(/"Hello"/.test(pr.messages[0].content.text) && /text_animator/.test(pr.messages[0].content.text), "prompts render their arguments");
 
@@ -107,6 +120,8 @@ try {
   await new Promise((res) => setTimeout(res, 200));
   r = await client.callTool({ name: "ae_status", arguments: {} });
   check(!r.isError && /"connected": true/.test(text(r)) && /localized/.test(text(r)), "ae_status connected, notes localized AE");
+  const st0 = JSON.parse(text(r));
+  check(st0.motionReferences?.comps?.[0]?.layers?.[0]?.layer === "Click" && /copy_animation/.test(st0.motionReferences.tip) && !st0.afterEffects.motionReferences, "ae_status surfaces motion references with a copy_animation tip");
   const presence = readdirSync(join(bridge, "servers")).map((f) => JSON.parse(readFileSync(join(bridge, "servers", f), "utf8")));
   check(presence.some((p) => p.client === "e2e-test"), "server advertises the MCP client name to the panel");
 
@@ -118,12 +133,22 @@ try {
   r = await client.callTool({ name: "set_keyframes", arguments: { layer: "Title", property: "Position", keyframes: '[{"time":0,"value":[0,540]},{"time":1,"value":[960,540],"easing":"easy ease"}]' } });
   const kfReq = seen.find((q) => q.command === "set_keyframes");
   check(!r.isError && Array.isArray(kfReq?.args.keyframes) && kfReq.args.keyframes[1].easing === "ease", "keyframes given as a JSON string, easing alias normalized");
+  check(kfReq?.label === "Keyframing Title > Position (2 keys)" && kfReq?.kind === "edit", `requests carry a readable label for the panel ("${kfReq?.label}")`);
+  check(activitySeen.some((a) => a.command === "set_keyframes" && /Keyframing Title/.test(a.label) && a.since > 0), "the server's presence file shows the command in flight");
+  const pres = readdirSync(join(bridge, "servers")).map((f) => JSON.parse(readFileSync(join(bridge, "servers", f), "utf8"))).find((p) => p.client === "e2e-test");
+  check(pres && pres.activity === null && pres.lastCall?.command === "set_keyframes" && pres.lastCall.ok === true && pres.calls >= 2, "after the call: no activity, lastCall recorded");
 
   r = await client.callTool({ name: "set_expression", arguments: { layer: 1, property: "Rotation", expression: "x * 2" } });
   check(!r.isError && text(r).startsWith("WARNING: The expression has an error"), "engine warnings are surfaced first");
 
   r = await client.callTool({ name: "get_layer", arguments: { layer: "Titel" } });
   check(r.isError && /LAYER_NOT_FOUND/.test(text(r)) && /Did you mean: Title/.test(text(r)), "engine errors keep code + hint");
+  check(seen.find((q) => q.command === "get_layer")?.kind === "inspect", "inspection commands are labeled as such");
+  const lastPres = readdirSync(join(bridge, "servers")).map((f) => JSON.parse(readFileSync(join(bridge, "servers", f), "utf8"))).find((p) => p.client === "e2e-test");
+  check(lastPres?.lastCall?.ok === false && lastPres.lastCall.command === "get_layer", "a failed call is recorded as such");
+  r = await client.callTool({ name: "copy_animation", arguments: { from_layer: "Click", layers: '["Button 1","Button 2"]', stagger: "2f", rest: "end" } });
+  const ca = seen.find((q) => q.command === "copy_animation");
+  check(!r.isError && Array.isArray(ca?.args.layers) && ca.args.stagger === "2f" && /Copying "Click" onto Button 1, Button 2/.test(ca.label), "copy_animation passes its arguments and is labeled");
 
   r = await client.callTool({ name: "capture_frame", arguments: { time: 1, max_size: 200 } });
   const img = r.content.find((c) => c.type === "image");
@@ -157,6 +182,7 @@ try {
   const settings = JSON.parse(readFileSync(join(projDir, ".claude", "settings.json"), "utf8"));
   check(settings.permissions.allow.includes("mcp__after-effects") && settings.permissions.ask.includes("mcp__after-effects__run_extendscript") && settings.permissions.ask.includes("mcp__after-effects__project_file"), "settings.json pre-approves the server, risky tools still ask");
   check(existsSync(join(projDir, ".claude", "skills", "after-effects", "SKILL.md")), "the cookbook is installed as a project skill");
+  check(/\*\*Motion references\*\*/.test(readFileSync(md, "utf8")) && /Click \(scale, 0-0.28s: UI button press\)/.test(readFileSync(md, "utf8")), "the snapshot lists motion references");
   r = await client.callTool({ name: "project_notes", arguments: { operation: "add_note", text: "Titles use Inter Bold, white." } });
   check(!r.isError && /Titles use Inter Bold/.test(readFileSync(md, "utf8")), "project_notes add_note appends a note");
   snapshotComps = [...snapshotComps, { name: "Outro", width: 1080, height: 1920, frameRate: 30, duration: 5, numLayers: 2, usedIn: 0 }];
@@ -186,6 +212,14 @@ try {
   check(readFileSync(md, "utf8").indexOf("ae-mcp:begin brief") < readFileSync(md, "utf8").indexOf("ae-mcp:begin snapshot"), "the brief comes before the snapshot");
 
   check(seen.every((q) => q.protocol === 1 && /^[0-9a-f]{12}$/.test(q.engineVersion)), "every request names protocol + engine version");
+
+  console.log("\nPanel robot (sprites)");
+  const manifest = JSON.parse(readFileSync(join(bridge, "sprites", "manifest.json"), "utf8"));
+  const states = ["idle", "sleep", "think", "look", "act", "alert", "oops", "happy", "off"];
+  check(states.every((k) => manifest.states[k]?.frames.length && manifest.states[k].ms > 0), "the server writes a sprite manifest with every panel state");
+  const frameFiles = [...new Set(Object.values(manifest.states).flatMap((st) => st.frames))];
+  const decodedFrames = frameFiles.map((f) => PNG.sync.read(readFileSync(join(bridge, "sprites", f))));
+  check(decodedFrames.every((d) => d.width === manifest.width && d.height === manifest.height && d.width === 60 && d.height === 48), `${frameFiles.length} frames are 60x48 PNGs`);
   check(readdirSync(join(bridge, "requests")).length === 0 && readdirSync(join(bridge, "responses")).length === 0, "request/response files are cleaned up");
 } catch (e) {
   failures++;
@@ -237,6 +271,28 @@ const bj = JSON.parse(out.stdout);
 check(bj.audience === "Étudiants, ton chaleureux" && bj.style === "Épuré" && bj.bpm === 128 && bj.extra?.Music === "Use the drop at 0:12" && /^[\x00-\x7f]*$/.test(out.stdout), "brief round-trips (accents escaped for the panel, extra sections kept)");
 out = cli("brief", "--dir", pdir, "--set", "nope=1");
 check(out.status === 1 && /unknown brief field/.test(out.stderr), "unknown brief fields are rejected");
+
+console.log("\nActivity hooks (Claude Code sessions)");
+const hook = (event, input) => spawnSync(process.execPath, [join(root, "dist", "hook.js"), event], { input: JSON.stringify(input), encoding: "utf8", env: { ...process.env, AEMCP_HOME: home } });
+const sess = () => JSON.parse(readFileSync(join(home, "bridge", "sessions", "s-1.json"), "utf8"));
+let h = hook("SessionStart", { session_id: "s-1", cwd: projDir });
+check(h.status === 0 && h.stdout === "" && sess().state === "idle", "SessionStart registers an idle session and prints nothing");
+hook("UserPromptSubmit", { session_id: "s-1", cwd: projDir, prompt: "Animate the title" });
+const w1 = sess();
+check(w1.state === "working" && w1.turnStartedAt > 0, "UserPromptSubmit marks the session working");
+hook("Notification", { session_id: "s-1", message: "Claude needs your permission to use run_extendscript", notification_type: "permission_prompt" });
+check(sess().state === "waiting" && /permission/.test(sess().message) && sess().turnStartedAt === w1.turnStartedAt, "a permission request marks it waiting (same turn)");
+hook("Stop", { session_id: "s-1" });
+check(sess().state === "idle" && sess().finishedAt > 0, "Stop marks it idle and records when the turn finished");
+hook("Notification", { session_id: "s-1", message: "Claude is waiting for your input", notification_type: "idle_prompt" });
+check(sess().state === "idle", "the idle reminder doesn't count as waiting for approval");
+h = hook("SessionEnd", { session_id: "s-1" });
+check(h.status === 0 && !existsSync(join(home, "bridge", "sessions", "s-1.json")), "SessionEnd removes the session");
+check(spawnSync(process.execPath, [join(root, "dist", "hook.js"), "Stop"], { input: "not json", encoding: "utf8", env: { ...process.env, AEMCP_HOME: home } }).status === 0, "a broken hook input never fails");
+out = cli("launch", "claude", "--new-window", "--dry-run", "--cwd", projDir);
+check(out.stdout.includes("--settings") && out.stdout.includes("claude-settings.json"), "launched Claude Code sessions load the activity hooks (--settings)");
+const hs = (await import(join(root, "dist", "launch.js"))).hookSettings();
+check(["SessionStart", "UserPromptSubmit", "Notification", "Stop", "SessionEnd"].every((e) => /hook\.js" /.test(hs.hooks[e][0].hooks[0].command)), "hook settings cover the session lifecycle");
 
 out = cli("help");
 check(out.status === 0 && /ae-mcp link/.test(out.stdout) && /ae-mcp claude/.test(out.stdout), "help lists link and claude");

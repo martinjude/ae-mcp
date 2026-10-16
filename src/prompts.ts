@@ -48,7 +48,8 @@ export function registerPrompts(server: McpServer) {
 - ${comp ? `Work in "${comp}".` : "Create a 1920x1080, 5 s composition unless the project uses another format."}
 - Use one batch call for the build: background, the text layer, and any supporting shapes.
 - Animate the text with text_animator (a preset like cascade_in or blur_in, about 0.8-1.2 s), then refine timing with edit_keyframes
-  (e.g. bezier 'ease_out_expo'). Add a subtle exit near the end.
+  (e.g. bezier 'ease_out_expo'). Add a subtle exit near the end. Reuse motionReferences from ae_status (copy_animation) when they fit.
+- Keep every layer only as long as it is visible (layer_operation trim_to_visible after animating).
 - Check with capture_frame frames: 6 and fix what looks off. Finish with a one-line summary of what you built.`),
   );
 
@@ -69,8 +70,33 @@ export function registerPrompts(server: McpServer) {
 - ae_status first; reuse the project's fonts and colors from projectNotes when present.
 - In one batch: a null "LT Control", an accent bar (add_shape_layer rectangle), the name and title text layers, all parented to the null,
   left-aligned in the lower-left title-safe area (about 8% from the left and 12% from the bottom).
-- Animate in over about 0.6 s (bar first, texts staggered with arrange_layers stagger, step 0.08) and out near the end with reverse animations.
+- Animate in over about 0.6 s (bar first, texts staggered with arrange_layers stagger, step "2f") and out near the end with reverse animations.
+  If ae_status lists motionReferences with a fitting entrance/exit, use copy_animation instead.
+- Trim the layers to their visible time (layer_operation trim_to_visible).
 - Precompose it as "Lower Third - ${name}" so it can be reused, then check with capture_frame frames: 6.`),
+  );
+
+  server.registerPrompt(
+    "motion_references",
+    {
+      title: "Set up motion references",
+      description: "Prepare a 'Motion References' comp where you animate example motions by hand, for Claude to copy onto other layers.",
+      argsSchema: {
+        motions: z.string().optional().describe("Motions to prepare, comma-separated, e.g. 'Click, Enter from left, Exit down, Hover'."),
+      },
+    },
+    ({ motions }) =>
+      user(`I want to animate some example motions by hand so you can reuse them with copy_animation.
+
+1. ae_status: if motionReferences already exist, list them and ask what to add.
+2. Otherwise create a composition "Motion References" with the project's usual size and frame rate (check the snapshot), 5 s long,
+   and one simple placeholder layer per motion (a small rounded rectangle, named after the motion), spaced out so they don't overlap:
+   ${motions ? motions.split(",").map((m) => `"${m.trim()}"`).join(", ") : "Click (press on a UI element), Enter from left, Enter from bottom, Exit"}.
+   Put a layer marker on each with a one-line description of what to animate. Don't animate them yourself.
+3. Tell me to animate each placeholder by hand (keyframes, easing, timing as I like them), each starting from its resting pose
+   (or ending on it for entrances), and to tell you when I'm done.
+4. When I'm done, read them with get_layer, summarize each motion (properties, duration, easing feel), and record in project_notes
+   that motion references live in "Motion References" and should be reused with copy_animation.`),
   );
 
   server.registerPrompt(

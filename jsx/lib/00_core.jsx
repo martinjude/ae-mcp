@@ -8,6 +8,7 @@
 
 L.commands = {};
 L._warnings = [];
+L._snapped = [];
 L.aeVersion = parseFloat(app.version);
 
 L.register = function (name, opts, fn) {
@@ -51,23 +52,86 @@ L.formatError = function (e) {
 
 L.warn = function (msg) { L._warnings.push(msg); };
 
+/* Per-command bookkeeping shared by dispatch and batch: warnings, frame snapping, comp switches. */
+L.beginCommand = function (modifying) {
+    L._warnings = [];
+    L._snapped = [];
+    L._modifying = !!modifying;
+    L._compSwitchWarned = false;
+};
+
+/* Turn the times moved onto frames so far into one warning (so the model learns the grid). */
+L.flushSnaps = function () {
+    var s = L._snapped;
+    if (s && s.length) {
+        var ex = [];
+        for (var i = 0; i < s.length && i < 3; i++) ex.push(L.round(s[i].from, 4) + "s -> " + L.round(s[i].to, 4) + "s (frame " + s[i].frame + ")");
+        L.warn(s.length + " time(s) moved to the nearest whole frame at " + L.round(s[0].fps, 3) + " fps: " + ex.join(", ") + (s.length > 3 ? ", ..." : "") +
+            ". Keyframes and layer times always land on frames; pass frames ('12f') or multiples of 1/" + L.round(s[0].fps, 3) + " s to get exactly what you mean.");
+    }
+    L._snapped = [];
+};
+
+L.endCommand = function () {
+    L.flushSnaps();
+    var st = L.state();
+    st.lastAt = new Date().getTime();
+    var ai = L.safe(function () { return app.project.activeItem; }, null);
+    st.activeAfter = (ai && ai instanceof CompItem) ? ai.id : null;
+};
+
 L.dispatch = function (name, args) {
     var c = L.commands[name];
     if (!c) throw L.err("UNKNOWN_COMMAND", "Unknown command '" + name + "'.", "The MCP server and the AE engine are out of sync; restart the MCP server.");
     if (!app.project && name !== "status") app.newProject();
-    L._warnings = [];
+    L.beginCommand(c.undo);
     var result;
     if (c.undo) app.beginUndoGroup("AE MCP: " + name);
     try {
         result = c.fn(args || {});
     } finally {
         if (c.undo) app.endUndoGroup();
+        L.endCommand();
     }
     if (L._warnings.length) {
         if (result && typeof result === "object" && !(result instanceof Array)) result.warnings = L._warnings;
         else result = { result: result, warnings: L._warnings };
     }
     return result;
+};
+
+/* ---------------------------------------------------------------- frame grid */
+
+L.frameOf = function (t, comp) { return Math.round(t / comp.frameDuration); };
+
+/* Times the engine writes (keyframes, layer in/out, markers) land on the comp's frame grid:
+ * sub-frame keys look fine to a script but break manual syncing in the timeline. `quiet` skips
+ * the "moved to a frame" note (for times that are only read, e.g. frame captures). */
+L.snapTime = function (t, comp, quiet) {
+    if (!comp || !comp.frameDuration || typeof t !== "number" || !isFinite(t)) return t;
+    var f = L.frameOf(t, comp), s = f * comp.frameDuration;
+    if (!quiet && Math.abs(s - t) > 1e-6 && L._snapped) L._snapped.push({ from: t, to: s, frame: f, fps: comp.frameRate });
+    return s;
+};
+
+/* A length (duration, step) as a whole number of frames, at least `minFrames`. */
+L.snapLength = function (d, comp, minFrames) {
+    if (!comp || !comp.frameDuration) return d;
+    var f = Math.max(minFrames === undefined ? 0 : minFrames, Math.round(d / comp.frameDuration));
+    return f * comp.frameDuration;
+};
+
+/* Setting inPoint can drag outPoint along (synthetic layers keep their length in AE 2026): set the
+ * in point, then put the out point back where it was (or where asked). */
+L.setInOut = function (layer, inP, outP) {
+    var o = (outP === undefined || outP === null) ? layer.outPoint : outP;
+    if (inP >= layer.outPoint) { layer.outPoint = o; layer.inPoint = inP; }
+    else layer.inPoint = inP;
+    if (Math.abs(layer.outPoint - o) > 1e-6) layer.outPoint = o;
+};
+
+L.onFrame = function (t, comp) {
+    return Math.abs(t / comp.frameDuration - Math.round(t / comp.frameDuration)) < 0.001;
 };
 
 /* ---------------------------------------------------------------- utilities */

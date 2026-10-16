@@ -67,14 +67,45 @@ L.findOrCreateFolder = function (name) {
     return app.project.items.addFolder(name);
 };
 
-L.rememberComp = function (comp) { L.state().lastCompId = comp.id; };
+L.rememberComp = function (comp) {
+    var st = L.state();
+    st.lastCompId = comp.id;
+    st.lastCompName = comp.name;
+};
 
-/* Resolve a composition. Omitted -> active comp -> last comp used through MCP -> the only comp. */
+/* While a session is mid-task (last command under 90 s ago), a composition the user activated in
+ * After Effects in the meantime does not hijack commands that omit `comp`: they keep going to the
+ * composition the model was working in, with a warning naming both. */
+L.STICKY_MS = 90000;
+L.stickyComp = function (ai) {
+    var st = L.state();
+    if (!st.lastCompId || ai.id === st.lastCompId) return null;
+    if (st.activeAfter === ai.id && st.ignoredActive !== ai.id) return null; // active since our last command: not a switch
+    if (!st.lastAt || new Date().getTime() - st.lastAt > L.STICKY_MS) return null;
+    var prev = L.itemById(st.lastCompId);
+    if (!prev || !(prev instanceof CompItem)) return null;
+    if (st.ignoredActive !== ai.id && !L._compSwitchWarned) {
+        L._compSwitchWarned = true;
+        L.warn("The user switched After Effects to composition '" + ai.name + "' while you were working, so this used '" + prev.name +
+            "' (the composition you were working in). Pass comp: '" + ai.name + "' to work in the active one.");
+    }
+    st.ignoredActive = ai.id;
+    return prev;
+};
+
+/* Resolve a composition. Omitted -> active comp (unless the user switched mid-task, see above)
+ * -> last comp used through MCP -> the only comp. */
 L.findComp = function (ref) {
     var comps = L.allComps(), c;
     if (ref === undefined || ref === null || L.trim(String(ref)) === "") {
         var ai = app.project.activeItem;
-        if (ai && ai instanceof CompItem) { L.rememberComp(ai); return ai; }
+        if (ai && ai instanceof CompItem) {
+            var sticky = L.stickyComp(ai);
+            if (sticky) return sticky;
+            L.state().ignoredActive = null;
+            L.rememberComp(ai);
+            return ai;
+        }
         var last = L.state().lastCompId;
         if (last) {
             c = L.itemById(last);
@@ -418,7 +449,7 @@ L.setPropValue = function (p, v, comp, time) {
     }
     var val = L.coerceValue(p, v, comp);
     if (time !== undefined && time !== null) {
-        p.setValueAtTime(L.toTime(time, comp), val);
+        p.setValueAtTime(L.snapTime(L.toTime(time, comp), comp), val);
         return;
     }
     if (p.numKeys > 0) {

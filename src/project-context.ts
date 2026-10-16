@@ -226,6 +226,7 @@ export interface Snapshot {
   footage?: { total: number; kinds: Record<string, number> };
   missing?: { name: string; path?: string | null }[];
   renderQueue?: { comp: string; status: string; output?: string | null }[];
+  motionReferences?: { comp: string; layers: { layer: string; animates: string[]; from?: number; to?: number; note?: string }[] }[];
   truncated?: boolean;
 }
 
@@ -270,6 +271,14 @@ function snapshotMarkdown(s: Snapshot | undefined): string {
   }
   if (s.missing?.length) out.push("", `**Missing footage:** ${s.missing.map((m) => `${m.name}${m.path ? ` (${m.path})` : ""}`).join("; ")}`);
   if (s.renderQueue?.length) out.push("", `**Render queue:** ${s.renderQueue.map((r) => `${r.comp} -> ${r.output ?? "?"} (${r.status})`).join("; ")}`);
+  const refs = (s.motionReferences ?? []).filter((r) => r.layers.length);
+  if (refs.length) {
+    out.push("", "**Motion references** (animated by hand; reuse with `copy_animation {from_layer: ...}`)");
+    for (const r of refs) {
+      const items = r.layers.map((l) => `${l.layer} (${l.animates.join(", ")}${l.from !== undefined ? `, ${l.from}-${l.to}s` : ""}${l.note ? `: ${l.note}` : ""})`);
+      out.push(`- ${r.comp}: ${items.join(" · ")}`);
+    }
+  }
   if (s.truncated) out.push("", "_Large project: the scan stopped early, so fonts/colors may be incomplete._");
   return out.join("\n");
 }
@@ -296,6 +305,9 @@ ${snapshotBlock(s)}
 - Follow the **Project brief** above: style, rhythm (place keyframes on beats when a tempo is given), brand.
 - Look before editing (\`get_composition\`, \`get_layer\`, \`get_selection\` for what the user selected).
 - Use \`batch\` to build several things in one call (one undo step).
+- Keep keyframes on whole frames (times snap to the frame grid; think in frames) and trim each layer to
+  when it is visible (\`layer_operation\` \`trim_to_visible\`).
+- Reuse the user's hand-made **Motion references** (listed in the snapshot) with \`copy_animation\`.
 - After visual changes, check with \`capture_frame\` (\`frames: 6\` gives a contact sheet of the motion).
 - Save before risky operations (\`project_file\` save). Never discard unsaved work without asking.
 - Put renders in \`./renders/\` next to the project unless told otherwise.

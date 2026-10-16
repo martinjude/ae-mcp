@@ -76,7 +76,7 @@ L.register("project_file", {}, function (a) {
 
 L.register("capture_frame", {}, function (a) {
     var comp = L.findComp(a.comp);
-    var t = L.has(a, "time") ? L.toTime(a.time, comp) : comp.time;
+    var t = L.snapTime(L.has(a, "time") ? L.toTime(a.time, comp) : comp.time, comp, true);
     if (t < 0 || t > comp.duration) throw L.err("BAD_VALUE", "time " + t + " is outside the composition (0 - " + L.round(comp.duration, 3) + "s).");
     if (!a.output_path) throw L.err("BAD_VALUE", "output_path missing (set by the server).");
     var f = new File(a.output_path);

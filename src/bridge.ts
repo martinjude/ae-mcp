@@ -1,8 +1,10 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { type Activity, describeCall, sessionsDir, turnInProgress } from "./activity.js";
 import { getEngine } from "./engine.js";
 import { paths, PROTOCOL, SERVER_NAME, SERVER_VERSION, serverSpec } from "./paths.js";
 import { reviveBridge, reviveProblem, reviveSucceeded, waitForHeartbeat } from "./revive.js";
+import { ensureSprites } from "./sprites.js";
 
 /** Heartbeat the panel writes about once per second. */
 export interface PanelHeartbeat {
@@ -16,7 +18,8 @@ export interface PanelHeartbeat {
   startedAt: number | null;
   processed: number;
   errors: number;
-  busy: { command: string; since: number } | null;
+  /** Command the panel is running right now; `label` (panel 0.4+) is the plain-language version. */
+  busy: { command: string; label?: string | null; since: number } | null;
   project: string | null;
   /** After Effects .app (macOS) or Support Files folder (Windows), panel 0.3+. */
   appPath?: string | null;
@@ -75,7 +78,7 @@ export function connection(): Connection {
   }
   const age = Date.now() - panel.time;
   if (panel.busy && age < 6 * 60 * 60 * 1000) {
-    return { state: "busy", panel, heartbeatAgeMs: age, message: `After Effects is busy running "${panel.busy.command}".` };
+    return { state: "busy", panel, heartbeatAgeMs: age, message: `After Effects is busy: ${panel.busy.label ?? `running "${panel.busy.command}"`}.` };
   }
   if (age > FRESH_MS) {
     const problem = reviveProblem();
@@ -130,8 +133,34 @@ export async function ensureConnected(waitMs = 12_000): Promise<Connection> {
   return conn;
 }
 
+/* What this server is doing, shown by the panel ("Claude: Keyframing Title > Position"). */
+const inFlight = new Map<number, Activity & { since: number }>();
+let lastCall: (Activity & { at: number; ok: boolean; ms: number }) | null = null;
+let callCount = 0;
+/** The most recent call still waiting for After Effects (a background snapshot can overlap a tool call). */
+const current = () => [...inFlight.values()].pop() ?? null;
+/** When this server last talked to After Effects (start of the current call, or end of the last one). */
+export const lastActivityAt = () => current()?.since ?? lastCall?.at ?? 0;
+
 /** Send one command to After Effects and wait for its result. */
 export async function call<T = any>(command: string, args: Record<string, unknown> = {}, opts: CallOptions = {}): Promise<T> {
+  const act = describeCall(command, args);
+  const key = ++callCount, since = Date.now();
+  inFlight.set(key, { ...act, since });
+  writeServerHeartbeat();
+  let ok = false;
+  try {
+    const result = await send<T>(command, args, opts, act);
+    ok = true;
+    return result;
+  } finally {
+    inFlight.delete(key);
+    lastCall = { ...act, at: Date.now(), ok, ms: Date.now() - since };
+    writeServerHeartbeat();
+  }
+}
+
+async function send<T>(command: string, args: Record<string, unknown>, opts: CallOptions, act: Activity): Promise<T> {
   ensureDirs();
   const conn = await ensureConnected();
   if (conn.state !== "connected" && conn.state !== "busy") {
@@ -145,7 +174,7 @@ export async function call<T = any>(command: string, args: Record<string, unknow
   const id = `${Date.now()}-${process.pid}-${String(++seq).padStart(5, "0")}`;
   const reqFile = join(paths.requests, `${id}.json`);
   const resFile = join(paths.responses, `${id}.json`);
-  writeAtomic(reqFile, JSON.stringify({ id, protocol: PROTOCOL, engineVersion: engine.version, command, args, sentAt: Date.now() }));
+  writeAtomic(reqFile, JSON.stringify({ id, protocol: PROTOCOL, engineVersion: engine.version, command, args, label: act.label, kind: act.kind, sentAt: Date.now() }));
 
   const timeoutMs = opts.timeoutMs ?? 30_000;
   const started = Date.now();
@@ -204,19 +233,29 @@ const serverFile = () => join(paths.servers, `${process.pid}.json`);
 function writeServerHeartbeat() {
   try {
     ensureDirs();
-    writeAtomic(serverFile(), JSON.stringify({ pid: process.pid, client: clientName, serverVersion: SERVER_VERSION, engineVersion: getEngine().version, time: Date.now() }));
+    writeAtomic(serverFile(), JSON.stringify({
+      pid: process.pid, client: clientName, serverVersion: SERVER_VERSION, engineVersion: getEngine().version, time: Date.now(),
+      activity: current(), lastCall, calls: callCount,
+    }));
   } catch {
     /* non-fatal */
   }
 }
 
-/** Resume the bridge in the background after a save or dialog paused it, so it is ready before the next tool call. */
+/**
+ * Resume the bridge in the background after a save or dialog paused it, so it is ready before the
+ * next tool call - but only while Claude is mid-task. Otherwise the next tool call resumes it: poking
+ * After Effects from outside while the user sits in a Save a Copy dialog helps nobody.
+ */
+const BACKGROUND_REVIVE_MS = 2 * 60_000;
 let watching = false;
 function watchBridge() {
   if (watching) return;
   const c = connection();
   if (c.state === "connected") return reviveSucceeded();
   if (c.state !== "not_responding" || !c.panel?.running) return;
+  if ((c.heartbeatAgeMs ?? 0) < 6000) return;
+  if (Date.now() - lastActivityAt() > BACKGROUND_REVIVE_MS && !turnInProgress()) return;
   watching = true;
   reviveBridge(c.panel, c.heartbeatAgeMs)
     .catch(() => "failed")
@@ -227,6 +266,7 @@ function watchBridge() {
 export function startPresence() {
   ensureDirs();
   writeInstallInfo();
+  try { ensureSprites(); } catch { /* the panel just doesn't animate */ }
   cleanupStale();
   writeServerHeartbeat();
   const timer = setInterval(() => {
@@ -274,5 +314,13 @@ function cleanupStale() {
     }
   } catch {
     /* best effort */
+  }
+  try {
+    for (const f of readdirSync(sessionsDir())) {
+      const p = join(sessionsDir(), f);
+      if (statSync(p).mtimeMs < Date.now() - 24 * 60 * 60_000) unlinkSync(p);
+    }
+  } catch {
+    /* no sessions folder */
   }
 }

@@ -32,7 +32,9 @@ Then:
 
 The panel's dot shows the connection state: **green** when an MCP client is connected, **orange**
 while it waits for a client, **red** when it can't write files (the preference above), and **gray**
-when the bridge is stopped. It also shows the AE version, the engine version, and a log of commands.
+when the bridge is stopped. Below it, a little 8-bit robot and two lines say what Claude is doing and
+whether you should keep your hands off (see [Working alongside Claude](#working-alongside-claude)), then
+the AE version, the engine version, and a log of commands in plain words.
 `ae-mcp doctor` checks everything from the terminal, including whether Claude Code is linked.
 
 ### Launching an assistant from After Effects
@@ -44,7 +46,9 @@ when the bridge is stopped. It also shows the AE version, the engine version, an
   bridge and opens the assistant in one click.
 - Claude Code starts with every After Effects tool pre-approved except `run_extendscript` and
   `project_file`, which still ask. If the server isn't linked yet, it is loaded for that session only
-  (`--mcp-config`).
+  (`--mcp-config`). It also loads `claude-settings.json` from the ae-mcp settings folder (`--settings`):
+  hooks that tell the panel when Claude starts and finishes a turn or waits for you. Nothing is written
+  into the project for this.
 - **Setup…** shows the client configuration, has a **Link Claude Code** button, and a field for the
   custom command (placeholders `{node}` `{server}` `{mcpConfig}` `{cwd}`, inserted already quoted).
 - Optional settings live in `~/Library/Application Support/ae-mcp/config.json`
@@ -60,9 +64,13 @@ when the bridge is stopped. It also shows the AE version, the engine version, an
 After Effects cancels script panels' timers whenever it shows a modal window: saving (the progress
 dialog), Save a Copy, auto-save, alerts, Preferences. The bridge loop is such a timer, so it used to stop
 after every save. Now it comes back on its own:
-- the ae-mcp server notices the silence within ~3 s and restarts the loop from outside (AppleScript
-  `DoScriptFile` on macOS, `AfterFX.exe -r` on Windows), and any tool call waits for it to resume;
-- without a running MCP client, hovering the panel restarts the loop (so does Stop then Start).
+- any tool call notices the silence and restarts the loop from outside (AppleScript `DoScriptFile` on
+  macOS, `AfterFX.exe -r` on Windows), then waits for it to resume;
+- while Claude is mid-task (a tool call in the last 2 minutes, or a turn in progress), the server also does
+  this in the background once the panel has been silent for 6 s, so the next call doesn't wait. When
+  Claude is idle it leaves After Effects alone, so a Save a Copy dialog you keep open isn't poked from outside;
+- hovering the panel restarts the loop (so does Stop then Start), and after a resume the panel re-enables
+  and redraws itself in case the modal window left it unclickable.
 
 On macOS the first resume asks permission to let your terminal control After Effects. `ae-mcp setup`
 asks it up front; `ae-mcp allow-resume` asks again, and `ae-mcp doctor` shows the status.
@@ -109,6 +117,50 @@ everything else is yours. The model records
 conventions with `project_notes` (`add_note`), and `ae_status` returns the notes to any MCP client.
 Turn it off with `"projectContext": false` in `config.json` or `AEMCP_PROJECT_CONTEXT=0`.
 
+## Working alongside Claude
+
+**What Claude is doing, and when to keep your hands off.** After Effects runs one script at a time on its
+main thread: during a command it is frozen, between commands it is yours. The panel tells you which is which:
+
+| Robot | Panel says | Your move |
+|---|---|---|
+| hammering | *Claude: Keyframing Title > Position in "Main"* | Hands off for a moment: it is editing. |
+| magnifying glass | *Claude: Looking at 6 frames* | It is only looking. |
+| thought bubble | *Claude is working (1m 05s) - last: Adding the text "Hello", 3s ago* | It may change that comp any second: work in another comp or wait. |
+| "!" | *Claude needs you in the terminal: ...permission...* | Approve or answer there. After Effects is yours meanwhile. |
+| happy | *Claude is done.* | Your turn. |
+| dozing / idle | *Claude is not connected / Claude is idle.* | Work freely. |
+
+Sessions started from the panel's **Launch** button or `ae-mcp claude` know exactly when a turn starts and
+ends (Claude Code hooks: `UserPromptSubmit`, `Stop`, `Notification`). Other clients fall back to "a command
+in the last 20 s". Every request carries a plain-language label ("Copying "Click" onto Button 1, Button 2"),
+which is also what the log shows. Untick **Animate** for still frames. The robot's frames ship with the
+server (written to `bridge/sprites`), like the engine.
+
+**If you switch compositions while Claude works**, its next commands that don't name a comp keep going to
+the comp it was working in (with a warning telling it you switched), instead of landing in yours. After 90 s
+without a command, the active comp is the default again.
+
+**Keyframes on frames.** Every keyframe, layer in/out point, marker and stagger step lands on the comp's frame
+grid, so you can line things up by hand afterwards. When a time had to move ("0.5 s" at 25 fps is frame 12.5),
+the result says so, so the model learns to think in frames. `get_layer` flags keys left between frames
+(`offFrame`), and `edit_keyframes {snap_to_frames: true}` moves them onto frames.
+
+**Layers only as long as they are seen.** `quick_animate` trims a layer when an entrance starts after its in
+point or an exit ends before its out point (`trim_layer: false` keeps it). `layer_operation {operation:
+"trim_to_visible"}` trims any layers to the frames where they are visible (opacity, scale, inside the frame),
+keeping the frame before they appear and the one after they disappear, like Alt+[ / Alt+] on the keys.
+`get_layer` reports when a layer is visible and suggests the trim.
+
+**Motion references: animate it once, Claude copies it.** For motions you care about (a UI click, an entrance
+from off-screen, a transition), animate one example by hand in a comp named **Motion References** (one layer per
+motion, named after it; a layer marker can describe it). `ae_status` and the project snapshot list them, and
+`copy_animation {from_layer: "Click", layers: ["Button"]}` applies them: transform values adapt to each target
+(offsets for position/rotation, proportional scale/opacity), easing and timing are kept, effects are added if
+missing, with `stagger`, `speed`/`duration` and `rest: "start"` for exits. Claude suggests making a reference
+when you want a specific motion that none covers; the `/mcp__after-effects__motion_references` prompt sets
+up the comp with placeholders for you to animate.
+
 ## Staying compatible with new After Effects versions
 
 - **The panel is thin and version-agnostic.** It only passes JSON back and forth. All After Effects
@@ -128,10 +180,10 @@ Turn it off with `"projectContext": false` in `config.json` or `AEMCP_PROJECT_CO
 
 ## Built for smaller models
 
-- **45 focused tools** with plain-language descriptions, enums, defaults and examples. The server
+- **46 focused tools** with plain-language descriptions, enums, defaults and examples. The server
   also sends usage instructions at initialization, the resource `ae-mcp://guide` holds a cookbook, and
-  4 MCP prompts (`review_composition`, `animate_title`, `lower_third`, `explain_project`) appear as slash
-  commands in Claude Code (`/mcp__after-effects__review_composition`).
+  5 MCP prompts (`review_composition`, `animate_title`, `lower_third`, `explain_project`, `motion_references`)
+  appear as slash commands in Claude Code (`/mcp__after-effects__review_composition`).
 - **Lenient inputs:** `"100"`, `"[960,540]"`, `"true"`, `"#FF8800"`, `"white"`, `[255,128,0]`,
   `"12f"`, `"0:00:01:15"`, `"easy ease"` and layer names in any case are all accepted.
 - **Smart defaults:** comp omitted → active comp (or the last used one); layer omitted → the
@@ -155,7 +207,7 @@ Turn it off with `"projectContext": false` in `config.json` or `AEMCP_PROJECT_CO
 | Status / inspect | `ae_status`, `get_selection`, `get_project`, `get_composition`, `get_layer`, `get_properties`, `list_effects`, `list_fonts`, `capture_frame` |
 | Create | `create_composition`, `add_text_layer`, `add_shape_layer`, `add_solid_layer`, `add_null_layer`, `add_adjustment_layer`, `add_camera_layer`, `add_light_layer`, `import_file`, `add_project_item_to_comp` |
 | Edit | `set_composition`, `set_layer`, `layer_operation`, `precompose_layers`, `set_property`, `update_text`, `add_mask`, `add_marker`, `edit_shape`, `arrange_layers`, `batch`, `undo` |
-| Animate | `set_keyframes`, `remove_keyframes`, `set_expression`, `quick_animate`, `text_animator`, `edit_keyframes` |
+| Animate | `set_keyframes`, `remove_keyframes`, `set_expression`, `quick_animate`, `text_animator`, `edit_keyframes`, `copy_animation` |
 | Effects | `apply_effect`, `manage_effect`, `layer_styles` |
 | Project / render | `manage_project_item`, `project_file`, `project_notes`, `render_composition` |
 | Advanced | `run_extendscript` |
@@ -164,8 +216,10 @@ Highlights of the motion tools:
 - `text_animator`: per-character / word / line animators with range selectors, or presets
   (`cascade_in`, `blur_in`, `word_by_word`, `random_fade`, `tracking_expand`, `scale_up`; `reverse` animates out).
 - `edit_keyframes`: easing on existing keys (named, CSS `cubic-bezier` arrays or names like `ease_out_expo`,
-  explicit speed/influence), interpolation, roving, and retiming (shift, scale, fit to a duration, reverse).
-  Without `property` it edits the keyframes selected in After Effects.
+  explicit speed/influence), interpolation, roving, retiming (shift, scale, fit to a duration, reverse) and
+  `snap_to_frames`. Without `property` it edits the keyframes selected in After Effects.
+- `copy_animation`: copies a layer's animation onto other layers, adapted to each one (motion references).
+- `layer_operation trim_to_visible`: cuts layers to the frames where they are actually visible.
 - `edit_shape`: repeater, offset paths, round corners, wiggle paths, zig zag, twist, pucker & bloat, merge
   and trim paths, fills/strokes and gradients, plus adding shapes to existing layers. (Gradient colors can't
   be set from scripts; After Effects keeps the default ramp.)
@@ -183,6 +237,7 @@ Ideas not built yet, roughly by value:
 - Footage: replace, interpret (fps, alpha, loop), relink missing files, collect/reduce project.
 - `.ffx` animation presets: browse the preset folders and apply them.
 - A prompt box in the panel that runs headless `claude -p` and shows the answer in After Effects.
+- Activity hooks for sessions not started by ae-mcp (an opt-in `ae-mcp hooks` that adds them to the user settings).
 - Dynamic `ae://` resources (project tree, comp details), and audio-to-keyframes.
 
 ## Development
@@ -199,6 +254,12 @@ npm run test:live   # runs every tool in a real After Effects (panel open), in a
 - Edits to `jsx/lib` reach After Effects on the next tool call; there's no need to restart AE or the
   server.
 - To add a tool, register a command in `jsx/lib` with `L.register("name", { undo: true }, fn)`, then
-  add a `ToolDef` with the same name in `src/tools`.
+  add a `ToolDef` with the same name in `src/tools`, and a label for the panel in `src/activity.ts`.
+- Engine code that writes times goes through `L.snapTime` (frame grid); in points through `L.setInOut`
+  (After Effects 2026 drags the out point along when a synthetic layer's in point changes).
+- The robot lives in `src/sprites.ts` (20x16 pixel grids); `node -e "import('./dist/sprites.js').then(m =>
+  require('fs').writeFileSync('sheet.png', m.spriteSheet()))"` renders every frame on one sheet.
+- `dist/hook.js` is the Claude Code hook (kept free of MCP imports so it starts fast); it writes
+  `bridge/sessions/<session>.json`.
 - Bridge folder: `~/Library/Application Support/ae-mcp/bridge` (macOS) or `%APPDATA%\ae-mcp\bridge`
   (Windows). Override it with `AEMCP_HOME`.

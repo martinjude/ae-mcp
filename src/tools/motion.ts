@@ -49,7 +49,8 @@ export const motionTools: ToolDef[] = [
     category: "animate",
     description:
       "Change keyframes that already exist: easing (named, a CSS cubic-bezier like [0.16, 1, 0.3, 1] or 'ease_out_expo', or explicit ease_in/ease_out speed+influence), " +
-      "interpolation (linear, bezier, hold, auto_bezier, continuous), roving, and timing: shift by seconds, scale/duration to retime, or reverse. " +
+      "interpolation (linear, bezier, hold, auto_bezier, continuous), roving, and timing: shift by seconds, scale/duration to retime, reverse, or snap_to_frames " +
+      "(moves keys that sit between frames onto the nearest frame; retimed keys always land on frames). " +
       "Targets: `property` on `layer` (all keys, or pick with `times` / `indices` / selected_keys), or omit property to edit the keyframes selected in After Effects.",
     input: {
       comp,
@@ -73,6 +74,35 @@ export const motionTools: ToolDef[] = [
       duration: time("Retime so the chosen keys span exactly this long.").optional(),
       anchor_time: time("Time that stays fixed when retiming (default: first chosen key).").optional(),
       reverse: bool("Play the chosen keys backwards.").optional(),
+      snap_to_frames: bool("Move keys that sit between frames onto the nearest whole frame (get_layer flags them as offFrame).").optional(),
+    },
+  },
+  {
+    name: "copy_animation",
+    title: "Copy an animation from a reference layer",
+    category: "animate",
+    description:
+      "Copy the keyframes (values, timing and easing) of one layer onto other layers, adapted to each target: by default transform values are relative to the " +
+      "target's current pose (position/rotation as offsets, scale/opacity proportionally; effects and other properties copy as-is), so a hand-made 'Click' " +
+      "or 'Enter from left' works on any layer. " +
+      "Use it to reuse motion references the user animated by hand (ae_status lists them under motionReferences; when from_comp is omitted, " +
+      "reference comps are searched first) or to repeat a motion across layers (stagger). Effects animated on the source are added to targets that lack them.",
+    input: {
+      comp: z.union([z.string(), z.number()]).optional().describe("Composition of the target layers (default: the active one)."),
+      layers: layers.optional().describe("Target layers (default: the selected layers)."),
+      from_layer: z.union([z.string(), z.number()]).describe("Layer whose animation is copied, e.g. 'Click'."),
+      from_comp: z.union([z.string(), z.number()]).optional().describe("Composition of the source layer (default: a motion-reference comp that has it, else the target comp)."),
+      properties: z.preprocess(parseJsonish, z.array(z.string())).optional().describe("Only these source properties (paths/names), e.g. ['Scale']. Default: every animated property."),
+      values: z.enum(["relative", "absolute"]).optional().describe("relative (default): adapt transform values to each target's current pose; absolute: copy the exact values."),
+      rest: z.enum(["end", "start"]).optional().describe("Which source keyframe is the 'rest pose' matched to the target's current values: end (default; entrances, clicks) or start (exits)."),
+      start_time: time("When the copied animation starts on the target (default: the target's in point; with rest: start, it ends at the out point).").optional(),
+      end_time: time("Alternatively, when it should end.").optional(),
+      duration: time("Retime the whole animation to this length.").optional(),
+      speed: num("Or play it this many times faster (2 = twice as fast).").optional(),
+      stagger: time("Delay added for each successive target layer.").optional(),
+      clear_existing: bool("Remove all existing keyframes on the copied properties first (default: only keys inside the pasted range are replaced).").optional(),
+      include_expressions: bool("Also copy expressions (default true).").optional(),
+      add_missing_effects: bool("Add effects the source animates but the target lacks (default true).").optional(),
     },
   },
   {

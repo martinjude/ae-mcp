@@ -11,6 +11,7 @@ import {
   applyPermissionMode, BRIEF_SECTIONS, type Brief, defaultPermissionMode, ensureContext, isPermissionMode, isProjectDir, PERMISSION_HELP,
   PERMISSION_MODES, type ProjectTarget, readBrief, readPermissionMode, renderBrief, targetForAep, targetForDir, writeBrief,
 } from "./project-context.js";
+import { ensureSprites } from "./sprites.js";
 import { BAD, DOT, OK } from "./term.js";
 
 const PANEL_NAME = basename(panelFile);
@@ -69,6 +70,7 @@ function cmdInstall(args: string[]) {
   const targets: AEInstall[] = dirFlag >= 0 && args[dirFlag + 1] ? [{ name: "custom", panelsDir: args[dirFlag + 1] }] : findAEInstalls();
   writeInstallInfo();
   getEngine();
+  try { ensureSprites(); } catch { /* optional */ }
   console.log(`ae-mcp ${SERVER_VERSION} - installing the AE MCP Bridge panel (v${bundled})\n`);
   if (!targets.length) {
     console.log("No After Effects installation found. Use --dir \"<After Effects>/Scripts/ScriptUI Panels\".");

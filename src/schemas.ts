@@ -32,7 +32,7 @@ export const layers = z
   .preprocess(parseJsonish, z.union([refValue, z.array(refValue).min(1)]))
   .describe('One layer or an array of layers (names or 1-based indices), e.g. ["Title", 3].');
 
-export const time = (desc = "Time in seconds (e.g. 1.5). Also accepts '12f' (frames) or timecode '0:00:01:15'.") =>
+export const time = (desc = "Time in seconds (e.g. 1.5); snapped to the comp's frames. Also accepts '12f' (frames) or timecode '0:00:01:15'.") =>
   z.union([z.number(), z.string()]).describe(desc);
 
 export const color = (desc = "Color as '#RRGGBB', a name like 'white', or [r, g, b] with 0-1 components.") =>
@@ -72,7 +72,7 @@ export const layerCommon = {
   rotation: num("Rotation in degrees.").optional(),
   opacity: num("Opacity 0-100.").optional(),
   start_time: time("When the layer starts, in seconds.").optional(),
-  duration: time("How long the layer lasts, in seconds (default: until the comp ends).").optional(),
+  duration: time("How long the layer lasts, in seconds (default: until the comp ends). Make it match when the element is on screen.").optional(),
   parent: refValue.optional().describe("Parent layer name or index."),
   three_d: bool("Make it a 3D layer.").optional(),
   blend_mode: blendMode.optional(),

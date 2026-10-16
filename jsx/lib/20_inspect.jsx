@@ -33,6 +33,8 @@ L.register("status", {}, function () {
         var ai = p.activeItem;
         if (ai && ai instanceof CompItem) o.activeComp = L.compSummary(ai);
         o.compositions = L.namesOf(L.allComps(), 50);
+        var refs = L.safe(function () { return L.motionRefs(3, 15); }, []);
+        if (refs.length) o.motionReferences = refs;
     }
     return o;
 });
@@ -98,10 +100,16 @@ L.TRANSFORM_KEYS = {
     "ADBE Rotate Z": "rotation", "ADBE Opacity": "opacity"
 };
 
-L.keyframesOf = function (p, max) {
+/* With `comp`, keys that sit between two frames are flagged (offFrame) and counted in L._offFrame. */
+L.keyframesOf = function (p, max, comp) {
     var keys = [];
-    for (var k = 1; k <= p.numKeys && k <= (max || 20); k++) {
-        keys.push({ time: L.round(p.keyTime(k), 3), value: L.val(p.keyValue(k)), interpolation: L.interpName(p.keyOutInterpolationType(k)) });
+    for (var k = 1; k <= p.numKeys; k++) {
+        var t = p.keyTime(k), off = comp && !L.onFrame(t, comp);
+        if (off) L._offFrame = (L._offFrame || 0) + 1;
+        if (k > (max || 20)) continue;
+        var o = { time: L.round(t, 3), value: L.val(p.keyValue(k)), interpolation: L.interpName(p.keyOutInterpolationType(k)) };
+        if (off) o.offFrame = true;
+        keys.push(o);
     }
     return keys;
 };
@@ -116,6 +124,7 @@ L.register("get_layer", {}, function (a) {
     var comp = L.findComp(a.comp), layer = L.findLayer(comp, a.layer);
     var o = L.layerSummary(layer);
     o.comp = comp.name;
+    L._offFrame = 0;
     var tr = layer.property("ADBE Transform Group"), t = {}, i, p;
     var sep = L.safe(function () { return tr.property("ADBE Position").dimensionsSeparated; }, false);
     var is3d = L.safe(function () { return layer.threeDLayer; }, false) || layer instanceof CameraLayer || layer instanceof LightLayer;
@@ -167,7 +176,7 @@ L.register("get_layer", {}, function (a) {
                 var hasExpr = L.safe(function () { return q.expressionEnabled && q.expression !== ""; }, false);
                 if (q.numKeys > 0 || hasExpr) {
                     var e = { path: L.propPath(q), name: q.name };
-                    if (q.numKeys) { e.numKeys = q.numKeys; e.keyframes = L.keyframesOf(q, a.max_keyframes || 12); }
+                    if (q.numKeys) { e.numKeys = q.numKeys; e.keyframes = L.keyframesOf(q, a.max_keyframes || 12, comp); }
                     if (hasExpr) { e.expression = q.expression; if (q.expressionError) e.expressionError = q.expressionError; }
                     animated.push(e);
                 }
@@ -177,6 +186,20 @@ L.register("get_layer", {}, function (a) {
         }
     })(layer);
     if (animated.length) o.animated = animated;
+    if (L._offFrame) L.warn(L._offFrame + " keyframe(s) on this layer sit between frames (offFrame), which makes them hard to line up by hand. Fix with edit_keyframes {property: ..., snap_to_frames: true}.");
+    var offTimes = [];
+    if (!L.onFrame(layer.inPoint, comp)) offTimes.push("inPoint " + L.round(layer.inPoint, 4));
+    if (!L.onFrame(layer.outPoint, comp)) offTimes.push("outPoint " + L.round(layer.outPoint, 4));
+    if (offTimes.length) L.warn("The layer's " + offTimes.join(" and ") + " fall between frames; set them on frames with set_layer (in_point / out_point).");
+    var vr = L.safe(function () { return L.visibleRange(layer, comp, 600); }, null);
+    if (vr && !vr.skipped) {
+        o.visible = vr.never ? "never between its in and out points" : { from: vr.first, to: vr.last };
+        var fd = comp.frameDuration;
+        if (!vr.never && (vr.first - layer.inPoint > 2 * fd + 0.0001 || layer.outPoint - vr.last > 3 * fd + 0.0001)) {
+            L.warn("The layer spans " + L.round(layer.inPoint, 3) + "-" + L.round(layer.outPoint, 3) + "s but is only visible " + vr.first + "-" + vr.last +
+                "s. Trim it to what is on screen: layer_operation {operation: 'trim_to_visible', layers: ['" + layer.name + "']}.");
+        }
+    }
     return o;
 });
 

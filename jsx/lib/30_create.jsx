@@ -1,7 +1,12 @@
 /* 30_create.jsx - compositions, layers and imports. */
 
+/* Opening a comp ourselves is not a user switch (see L.stickyComp). */
 L.openInViewer = function (comp) {
-    L.safe(function () { comp.openInViewer(); return true; }, false);
+    var viewer = L.safe(function () { return comp.openInViewer(); }, null);
+    var st = L.state();
+    st.activeAfter = comp.id;
+    st.ignoredActive = null;
+    return viewer;
 };
 
 L.register("create_composition", { undo: true }, function (a) {
@@ -30,10 +35,10 @@ L.register("set_composition", { undo: true }, function (a) {
     if (L.has(a, "frame_rate")) { comp.frameRate = L.toNumber(a.frame_rate, "frame_rate"); changed.push("frameRate"); }
     if (L.has(a, "duration")) { comp.duration = L.toTime(a.duration, comp, "duration"); changed.push("duration"); }
     if (L.has(a, "bg_color")) { comp.bgColor = L.toColor(a.bg_color, "bg_color"); changed.push("bgColor"); }
-    if (L.has(a, "work_area_start")) { comp.workAreaStart = L.toTime(a.work_area_start, comp); changed.push("workAreaStart"); }
-    if (L.has(a, "work_area_duration")) { comp.workAreaDuration = L.toTime(a.work_area_duration, comp); changed.push("workAreaDuration"); }
+    if (L.has(a, "work_area_start")) { comp.workAreaStart = L.snapTime(L.toTime(a.work_area_start, comp), comp); changed.push("workAreaStart"); }
+    if (L.has(a, "work_area_duration")) { comp.workAreaDuration = L.snapLength(L.toTime(a.work_area_duration, comp), comp, 1); changed.push("workAreaDuration"); }
     if (L.has(a, "motion_blur")) { comp.motionBlur = L.toBool(a.motion_blur); changed.push("motionBlur"); }
-    if (L.has(a, "current_time")) { comp.time = L.toTime(a.current_time, comp); changed.push("currentTime"); }
+    if (L.has(a, "current_time")) { comp.time = L.snapTime(L.toTime(a.current_time, comp), comp); changed.push("currentTime"); }
     if (L.has(a, "folder")) { comp.parentFolder = L.findOrCreateFolder(a.folder); changed.push("folder"); }
     if (a.open_in_viewer) { L.openInViewer(comp); changed.push("openedInViewer"); }
     return { changed: changed, comp: L.compSummary(comp) };
@@ -55,8 +60,8 @@ L.toLabel = function (v) {
 L.applyLayerCommon = function (layer, comp, a) {
     if (a.name) layer.name = String(a.name);
     if (L.has(a, "three_d") && layer instanceof AVLayer) layer.threeDLayer = L.toBool(a.three_d);
-    if (L.has(a, "start_time")) layer.startTime = L.toTime(a.start_time, comp, "start_time");
-    if (L.has(a, "duration")) layer.outPoint = layer.inPoint + L.toTime(a.duration, comp, "duration");
+    if (L.has(a, "start_time")) layer.startTime = L.snapTime(L.toTime(a.start_time, comp, "start_time"), comp);
+    if (L.has(a, "duration")) layer.outPoint = layer.inPoint + L.snapLength(L.toTime(a.duration, comp, "duration"), comp, 1);
     var tr = layer.property("ADBE Transform Group");
     if (L.has(a, "position")) L.setPropValue(tr.property("ADBE Position"), a.position, comp);
     if (L.has(a, "scale")) L.setPropValue(tr.property("ADBE Scale"), a.scale, comp);

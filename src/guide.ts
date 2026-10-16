@@ -3,15 +3,19 @@ export const INSTRUCTIONS = `This server controls Adobe After Effects.
 
 How to work well:
 1. Call ae_status first. If it is not connected, call it once more a few seconds later (the bridge resumes by itself after After Effects saves or closes a dialog); if it still is not connected, tell the user its "fix" text. Follow the projectBrief it returns (style, rhythm: with a tempo, place keyframes on beats = 60/BPM s; brand) and the projectNotes.
-2. Look before you edit: get_composition lists layers (index 1 = top); get_layer shows transform, effects and keyframes; get_properties gives exact property paths; get_selection shows what the user selected.
+2. Look before you edit: get_composition lists layers (index 1 = top); get_layer shows transform, effects, keyframes and when the layer is visible; get_properties gives exact property paths; get_selection shows what the user selected.
 3. References: "comp" = composition name (omit it to use the active composition). "layer" = layer name or 1-based index.
 4. Units: time in seconds; position in pixels from the comp's top-left (comp center = [width/2, height/2]); scale and opacity in percent; rotation in degrees; colors as "#RRGGBB".
-5. Prefer the high-level tools: add_text_layer / add_shape_layer / add_solid_layer, set_layer for transform and switches, quick_animate for fades, slides, pops and spins, text_animator for per-character text animation, set_keyframes for custom motion and edit_keyframes to refine easing/timing, edit_shape for repeaters and other shape operators, layer_styles for shadows/strokes/glows, arrange_layers to align, distribute and stagger, apply_effect for effects. Use set_property for anything else.
-6. Several steps at once: batch runs many tool calls in one round trip and one undo step.
-7. After visual changes, call capture_frame to see the result (frames: 6 gives a contact sheet of the motion) and fix what looks wrong.
-8. Each modifying call is one undo step; "undo" reverts it. Record lasting project conventions with project_notes add_note; when the user describes the style, rhythm, tempo or brand, save it with project_notes set_brief.
-9. Errors explain what went wrong and list valid options (layer names, property paths, effect names). Read the hint and retry with corrected arguments.
-10. run_extendscript is a last resort when no tool fits.
+5. Think in frames: every keyframe and layer time snaps to the comp's frame grid (at 25 fps one frame = 0.04 s; at 30 fps 1/30 s), so the user can line things up by hand. Pass frames ("12f") or multiples of the frame duration; a warning tells you when a time was moved.
+6. Layers live only while they are seen: give each layer the in/out points of its element (start_time/duration when creating, set_layer in_point/out_point), and after animating entrances/exits run layer_operation trim_to_visible. Don't leave layers spanning the whole comp when the element only shows for part of it.
+7. Prefer the high-level tools: add_text_layer / add_shape_layer / add_solid_layer, set_layer for transform and switches, quick_animate for fades, slides, pops and spins, text_animator for per-character text animation, set_keyframes for custom motion and edit_keyframes to refine easing/timing, copy_animation to reuse an existing motion, edit_shape for repeaters and other shape operators, layer_styles for shadows/strokes/glows, arrange_layers to align, distribute and stagger, apply_effect for effects. Use set_property for anything else.
+8. Motion references: when ae_status lists motionReferences (hand-made example animations), reuse them with copy_animation instead of inventing that motion. When the user wants a specific recurring motion (UI clicks, entrances from off-screen, transitions...) and none exists, or your version doesn't match their taste, suggest they animate one example by hand in a composition named "Motion References" (one layer per motion, named after it, e.g. "Click", "Enter from left"); then copy it.
+9. Several steps at once: batch runs many tool calls in one round trip and one undo step.
+10. After visual changes, call capture_frame to see the result (frames: 6 gives a contact sheet of the motion) and fix what looks wrong.
+11. The user may keep working in After Effects while you work: pass comp explicitly in multi-step work, don't switch the viewer to other comps without need, and before long operations (render_composition, big batches, opening projects) tell the user After Effects will be busy for a moment.
+12. Each modifying call is one undo step; "undo" reverts it. Record lasting project conventions with project_notes add_note; when the user describes the style, rhythm, tempo or brand, save it with project_notes set_brief.
+13. Errors explain what went wrong and list valid options (layer names, property paths, effect names). Read the hint and retry with corrected arguments.
+14. run_extendscript is a last resort when no tool fits.
 More examples: read the resource ae-mcp://guide.`;
 
 /** Longer cookbook, exposed as a resource. */
@@ -50,9 +54,31 @@ edit_keyframes {layer: "Logo", property: "Position", duration: 0.6}   retime the
 edit_keyframes {layer: "Logo", property: "Scale", shift: -0.2}   or reverse: true, interpolation: "hold"
 Without "property", edit_keyframes works on the keyframes the user selected in After Effects (see get_selection).
 
+## Frames and layer timing
+Times snap to whole frames of the comp. At 25 fps: 0.04 s per frame, so 0.5 s is between frames (it becomes 0.52 s);
+use "12f" or 0.48. edit_keyframes {property: "Position", snap_to_frames: true} fixes keys that sit between frames.
+Trim layers to what is on screen: add_text_layer {..., start_time: 1, duration: 3}, set_layer {in_point: "25f", out_point: "100f"},
+or after animating: layer_operation {operation: "trim_to_visible", layers: ["Title", "Logo"]}. quick_animate trims by itself when an
+entrance starts after the layer's in point or an exit ends before its out point.
+
+## Motion references (copy the user's own animations)
+The user animates an example once, by hand, in a comp named "Motion References" (layers like "Click", "Enter from left").
+ae_status lists them (motionReferences). Reuse:
+copy_animation {from_layer: "Click", layers: ["Button"], start_time: 2}
+copy_animation {from_layer: "Enter from left", layers: ["Card 1", "Card 2", "Card 3"], stagger: "3f"}
+copy_animation {from_layer: "Exit", layers: ["Title"], rest: "start"}   (exits: the first key is the rest pose; ends at the out point)
+Transform values adapt to each target (offsets for position/rotation, proportional scale/opacity; effects copy as-is and are added
+when missing), easing is kept; values: "absolute" copies exact values.
+No reference yet for a motion the user cares about? Suggest they make one, then copy it.
+
+## Working while the user works
+The user can keep using After Effects between your commands, but not during one. Pass comp explicitly; if the user switches
+compositions while you are mid-task, commands that omit comp keep going to the one you were working in (with a warning).
+Warn the user before long operations (renders, big batches).
+
 ## Layout and stagger
 arrange_layers {layers: ["A", "B", "C"], operation: "distribute"}; {operation: "align", align: ["left", "bottom"], to: "comp", margin: 80}
-arrange_layers {layers: ["Word 1", "Word 2", "Word 3"], operation: "stagger", step: 0.08}
+arrange_layers {layers: ["Word 1", "Word 2", "Word 3"], operation: "stagger", step: "2f"}
 
 ## Effects
 apply_effect {layer: "Hello", effect: "Glow", properties: {"Glow Radius": 40}}

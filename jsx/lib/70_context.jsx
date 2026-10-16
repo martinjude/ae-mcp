@@ -105,6 +105,7 @@ L.register("project_snapshot", {}, function (a) {
         footage: { total: footage, kinds: kinds },
         missing: missing,
         renderQueue: rq,
+        motionReferences: L.safe(function () { return L.motionRefs(3, 20); }, []),
         truncated: truncated || undefined
     };
 });

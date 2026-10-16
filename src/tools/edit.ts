@@ -57,15 +57,18 @@ export const editTools: ToolDef[] = [
     destructive: true,
     description:
       "Structural layer operations: duplicate, delete, move_to_top, move_to_bottom, move_up, move_down, move_before (target), move_after (target), " +
-      "move_to_index (index), select, deselect. Works on one or several layers. Index 1 is the top of the stack (drawn in front).",
+      "move_to_index (index), select, deselect, and trim_to_visible: cut each layer's in/out points to the frames where it is actually visible " +
+      "(opacity > 0, scale not 0, inside the frame), so layers don't span the whole comp when the element only appears for part of it. " +
+      "Works on one or several layers (default: the selected ones). Index 1 is the top of the stack (drawn in front).",
     input: {
       comp,
-      layers,
-      operation: z.enum(["duplicate", "delete", "move_to_top", "move_to_bottom", "move_up", "move_down", "move_before", "move_after", "move_to_index", "select", "deselect"]),
+      layers: layers.optional().describe('One layer or an array of layers (names or 1-based indices). Default: the selected layers.'),
+      operation: z.enum(["duplicate", "delete", "move_to_top", "move_to_bottom", "move_up", "move_down", "move_before", "move_after", "move_to_index", "trim_to_visible", "select", "deselect"]),
       target: z.union([z.string(), z.number()]).optional().describe("Reference layer for move_before / move_after."),
       index: int("Destination index for move_to_index.").optional(),
       new_name: z.string().optional().describe("Name for duplicates."),
       exclusive: bool("For select: deselect all other layers first (default true).").optional(),
+      pad: time("For trim_to_visible: extra time to keep before and after the visible part (default 0).").optional(),
     },
   },
   {
@@ -249,7 +252,8 @@ export const animateTools: ToolDef[] = [
     description:
       "One-call animations: fade_in, fade_out, scale_in, scale_out, pop_in (overshoot), slide_in / slide_out (direction left|right|top|bottom), " +
       "spin (turns), wiggle (expression; frequency, amount), pulse (expression; frequency, amount %), typewriter (text layers). " +
-      "*_in animations default to starting at the layer's in point, *_out ones end at its out point. Animations end on the layer's current values.",
+      "*_in animations default to starting at the layer's in point, *_out ones end at its out point. Animations end on the layer's current values. " +
+      "When an entrance starts after the layer's in point (or an exit ends before its out point), the layer is trimmed to it, since it is invisible there.",
     input: {
       comp,
       layer,
@@ -264,6 +268,7 @@ export const animateTools: ToolDef[] = [
       property: z.string().optional().describe("wiggle: property to wiggle (default Position)."),
       easing: easing.optional().describe("Easing for keyframed animations (default 'ease')."),
       ease_influence: num("Ease strength 0.1-100.").optional(),
+      trim_layer: bool("Trim the layer where the animation leaves it invisible (default true).").optional(),
     },
   },
 ];

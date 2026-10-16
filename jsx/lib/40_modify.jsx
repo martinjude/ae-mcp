@@ -51,12 +51,12 @@ L.register("set_layer", { undo: true }, function (a) {
     if (L.has(a, "collapse_transformation")) { layer.collapseTransformation = L.toBool(a.collapse_transformation); changed.push("collapseTransformation"); }
     if (L.has(a, "blend_mode")) { layer.blendingMode = L.enumValue(BlendingMode, L.BLEND_KEYS, a.blend_mode, "blend_mode"); changed.push("blendMode"); }
     if (L.has(a, "stretch")) { layer.stretch = L.toNumber(a.stretch, "stretch"); changed.push("stretch"); }
-    if (L.has(a, "start_time")) { layer.startTime = L.toTime(a.start_time, comp, "start_time"); changed.push("startTime"); }
+    if (L.has(a, "start_time")) { layer.startTime = L.snapTime(L.toTime(a.start_time, comp, "start_time"), comp); changed.push("startTime"); }
     if (L.has(a, "in_point") || L.has(a, "out_point")) {
-        var inP = L.has(a, "in_point") ? L.toTime(a.in_point, comp, "in_point") : layer.inPoint;
-        var outP = L.has(a, "out_point") ? L.toTime(a.out_point, comp, "out_point") : layer.outPoint;
+        var inP = L.has(a, "in_point") ? L.snapTime(L.toTime(a.in_point, comp, "in_point"), comp) : layer.inPoint;
+        var outP = L.has(a, "out_point") ? L.snapTime(L.toTime(a.out_point, comp, "out_point"), comp) : layer.outPoint;
         if (outP <= inP) throw L.err("BAD_VALUE", "out_point (" + outP + ") must be after in_point (" + inP + ").");
-        if (inP >= layer.outPoint) { layer.outPoint = outP; layer.inPoint = inP; } else { layer.inPoint = inP; layer.outPoint = outP; }
+        L.setInOut(layer, inP, outP);
         changed.push("inPoint/outPoint");
     }
     if (L.has(a, "parent")) {
@@ -113,6 +113,8 @@ L.register("layer_operation", { undo: true }, function (a) {
         else if (idx >= comp.numLayers) ly.moveToEnd();
         else if (idx < ly.index) ly.moveBefore(comp.layer(idx));
         else if (idx > ly.index) ly.moveAfter(comp.layer(idx));
+    } else if (op === "trimtovisible" || op === "trim") {
+        return L.trimToVisible(comp, layers, a);
     } else if (op === "select") {
         if (a.exclusive === undefined || L.toBool(a.exclusive)) for (i = 1; i <= comp.numLayers; i++) comp.layer(i).selected = false;
         for (i = 0; i < layers.length; i++) layers[i].selected = true;
@@ -120,7 +122,7 @@ L.register("layer_operation", { undo: true }, function (a) {
         for (i = 0; i < layers.length; i++) layers[i].selected = false;
     } else {
         throw L.err("BAD_VALUE", "Unknown operation '" + a.operation + "'.",
-            "Use duplicate, delete, move_to_top, move_to_bottom, move_up, move_down, move_before, move_after, move_to_index, select or deselect.");
+            "Use duplicate, delete, move_to_top, move_to_bottom, move_up, move_down, move_before, move_after, move_to_index, trim_to_visible, select or deselect.");
     }
     return { operation: a.operation, layers: L.summaries(layers), order: L.layerChoices(comp) };
 });
@@ -248,12 +250,83 @@ L.register("add_marker", { undo: true }, function (a) {
         if (!prop) throw L.err("UNSUPPORTED", "Composition markers need After Effects 14.0 or newer; pass `layer` to add a layer marker.");
         target = "composition '" + comp.name + "'";
     }
-    var t = L.has(a, "time") ? L.toTime(a.time, comp) : comp.time;
+    var t = L.snapTime(L.has(a, "time") ? L.toTime(a.time, comp) : comp.time, comp, !L.has(a, "time"));
     var mv = new MarkerValue(a.comment ? String(a.comment) : "");
-    if (L.has(a, "duration")) mv.duration = L.toTime(a.duration, comp, "duration");
+    if (L.has(a, "duration")) mv.duration = L.snapLength(L.toTime(a.duration, comp, "duration"), comp, 0);
     if (a.chapter) mv.chapter = String(a.chapter);
     if (a.url) mv.url = String(a.url);
     if (L.has(a, "label")) L.safe(function () { mv.label = L.toLabel(a.label); });
     prop.setValueAtTime(t, mv);
     return { target: target, time: L.round(t, 3), markers: L.markersOf(prop) };
 });
+
+/* ---------------------------------------------------------------- visibility over time */
+
+/* Whether the layer shows anything at time t: own opacity above 0, no zero scale, and (2D layers)
+ * bounds that overlap the comp frame. Effects, masks, mattes and text animators are not evaluated. */
+L.visibleAt = function (layer, comp, t) {
+    var tr = layer.property("ADBE Transform Group");
+    var op = L.safe(function () { return tr.property("ADBE Opacity").valueAtTime(t, false); }, 100);
+    if (op <= 0.0001) return false;
+    var sc = L.safe(function () { return tr.property("ADBE Scale").valueAtTime(t, false); }, null);
+    if (sc && (Math.abs(sc[0]) < 0.0001 || Math.abs(sc[1]) < 0.0001)) return false;
+    if (layer.adjustmentLayer || L.safe(function () { return layer.threeDLayer; }, false)) return true;
+    var b = L.safe(function () { return L.compBounds(layer, t); }, null);
+    if (!b) return true;
+    if (b.width <= 0.0001 || b.height <= 0.0001) return false;
+    return b.right > 0 && b.left < comp.width && b.bottom > 0 && b.top < comp.height;
+};
+
+/* Why a layer is skipped by visibility checks (null if it can be checked). */
+L.visibilitySkip = function (layer) {
+    if (layer instanceof CameraLayer || layer instanceof LightLayer) return "camera/light";
+    if (layer.nullLayer) return "null";
+    if (!layer.enabled) return "hidden (eye off)";
+    if (L.safe(function () { return layer.guideLayer; }, false)) return "guide layer";
+    if (L.safe(function () { return layer.isTrackMatte; }, false)) return "used as a track matte";
+    if (L.safe(function () { return !layer.hasVideo; }, false)) return "no video (audio only)";
+    return null;
+};
+
+/* First and last frame where the layer is visible within its in/out range, sampling at most
+ * `maxSamples` frames per direction. {first, last} in seconds, {never: true}, or {skipped: reason}. */
+L.visibleRange = function (layer, comp, maxSamples) {
+    var why = L.visibilitySkip(layer);
+    if (why) return { skipped: why };
+    var fd = comp.frameDuration, f0 = Math.ceil(layer.inPoint / fd - 0.001), f1 = Math.ceil(layer.outPoint / fd - 0.001) - 1;
+    if (f1 < f0) return { never: true };
+    var step = Math.max(1, Math.ceil((f1 - f0 + 1) / (maxSamples || 2000))), f, first = null, last = null;
+    for (f = f0; f <= f1; f += step) if (L.visibleAt(layer, comp, f * fd)) { first = f; break; }
+    if (first === null) return { never: true };
+    // refine a coarse hit: the frame just before may already be visible
+    while (step > 1 && first > f0 && L.visibleAt(layer, comp, (first - 1) * fd)) first--;
+    for (f = f1; f >= first; f -= step) if (L.visibleAt(layer, comp, f * fd)) { last = f; break; }
+    while (step > 1 && last < f1 && L.visibleAt(layer, comp, (last + 1) * fd)) last++;
+    return { first: L.round(first * fd, 4), last: L.round(last * fd, 4), firstFrame: first, lastFrame: last };
+};
+
+/* layer_operation trim_to_visible: cut the layer's in/out to the frames where it can be seen. The
+ * frame before it appears and the frame after it disappears are kept, so entrance/exit keyframes
+ * stay on the layer's first frame and at its end. Never extends a layer. */
+L.trimToVisible = function (comp, layers, a) {
+    var fd = comp.frameDuration, pad = L.has(a, "pad") ? L.snapLength(L.toTime(a.pad, comp, "pad"), comp, 0) : 0;
+    var out = [], skipped = [], unchanged = [], t0 = new Date().getTime();
+    for (var i = 0; i < layers.length; i++) {
+        var ly = layers[i];
+        if (new Date().getTime() - t0 > 20000) { skipped.push(ly.name + " (time budget reached; call again)"); continue; }
+        if (ly.locked) { skipped.push(ly.name + " (locked)"); continue; }
+        var r = L.visibleRange(ly, comp, 2000);
+        if (r.skipped) { skipped.push(ly.name + " (" + r.skipped + ")"); continue; }
+        if (r.never) { skipped.push(ly.name + " (never visible between its in and out points: delete it or check it)"); continue; }
+        var newIn = Math.max(ly.inPoint, (r.firstFrame - 1) * fd - pad);
+        var newOut = Math.min(ly.outPoint, (r.lastFrame + 2) * fd + pad);
+        if (newIn - ly.inPoint < fd / 2 && ly.outPoint - newOut < fd / 2) { unchanged.push(ly.name); continue; }
+        var was = { inPoint: L.round(ly.inPoint, 3), outPoint: L.round(ly.outPoint, 3) };
+        L.setInOut(ly, L.snapTime(newIn, comp, true), L.snapTime(newOut, comp, true));
+        out.push({ index: ly.index, name: ly.name, was: was, now: { inPoint: L.round(ly.inPoint, 3), outPoint: L.round(ly.outPoint, 3) }, visible: { from: r.first, to: r.last } });
+    }
+    return {
+        operation: "trim_to_visible", trimmed: out, alreadyTight: unchanged.length ? unchanged : undefined, skipped: skipped.length ? skipped : undefined,
+        note: "Visibility = own opacity > 0, scale not 0 and (2D) bounds overlapping the frame; effects, masks, mattes and text animators are not evaluated."
+    };
+};

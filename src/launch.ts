@@ -5,7 +5,7 @@ import { dirname, join } from "node:path";
 import { writeInstallInfo } from "./bridge.js";
 import { CLAUDE_INSTALL_HINT, childEnv, claudeHasServer, claudeStatus, resolveBin } from "./clients.js";
 import { getEngine } from "./engine.js";
-import { paths, readConfig, SERVER_NAME, SERVER_VERSION, serverSpec } from "./paths.js";
+import { hookScript, paths, readConfig, SERVER_NAME, SERVER_VERSION, serverSpec } from "./paths.js";
 import { defaultPermissionMode, ensureProjectContext, isProjectDir, type PermissionMode, readPermissionMode, RISKY_TOOLS } from "./project-context.js";
 import { allTools } from "./tools/index.js";
 import { BAD, DOT, OK } from "./term.js";
@@ -45,6 +45,21 @@ export function permissionArgs(mode: PermissionMode): string[] {
   if (mode === "yolo") return ["--permission-mode", "bypassPermissions"];
   if (mode === "ask") return [];
   return ["--allowedTools", allowedToolRules(mode).join(",")];
+}
+
+/**
+ * Claude Code settings loaded by launched sessions (`--settings`): hooks that report to the AE panel
+ * whether Claude is working on a turn, waiting for the user, or done. Nothing in the project changes.
+ */
+export function hookSettings() {
+  const q = (s: string) => `"${s.replace(/"/g, '\\"')}"`;
+  const on = (event: string) => [{ hooks: [{ type: "command", command: `${q(process.execPath)} ${q(hookScript)} ${event}`, timeout: 10 }] }];
+  return { hooks: Object.fromEntries(["SessionStart", "UserPromptSubmit", "Notification", "Stop", "SessionEnd"].map((e) => [e, on(e)])) };
+}
+
+function writeHookSettings() {
+  mkdirSync(paths.root, { recursive: true });
+  writeFileSync(paths.claudeSettings, JSON.stringify(hookSettings(), null, 2) + "\n", "utf8");
 }
 
 export function parseLaunchArgs(argv: string[]): LaunchOptions {
@@ -112,6 +127,8 @@ function planFor(o: LaunchOptions, cwd: string): Plan {
   }
   const mode = permissionModeFor(o, cwd);
   args.push(...permissionArgs(mode));
+  // Activity hooks for the panel ("Claude is working... / needs you / done"), unless the user passes their own --settings.
+  if (!o.passthrough.includes("--settings")) args.push("--settings", paths.claudeSettings);
   return { label: ASSISTANTS.claude, bin: "claude", binPath: resolveBin("claude"), args, installHint: CLAUDE_INSTALL_HINT, notes, mode };
 }
 
@@ -188,6 +205,7 @@ export async function runLaunch(argv: string[]): Promise<number> {
   if (!o.dryRun) {
     writeInstallInfo();
     getEngine();
+    if (o.client === "claude") try { writeHookSettings(); } catch { /* the session still works without activity hooks */ }
   }
   const ctx = o.aep && !o.dryRun ? ensureProjectContext(o.aep) : null;
 

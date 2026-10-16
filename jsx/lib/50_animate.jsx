@@ -48,15 +48,20 @@ L.setKeys = function (p, frames, comp, easing, influence) {
         throw L.err("DIMENSIONS_SEPARATED", "'" + p.name + "' has separated dimensions.", "Animate 'X Position' / 'Y Position' instead.");
     }
     if (!p.canVaryOverTime) throw L.err("NOT_ANIMATABLE", "'" + p.name + "' can't be animated.");
-    var times = [], i;
+    var times = [], seen = {}, merged = [], i;
     for (i = 0; i < frames.length; i++) {
         var f = frames[i];
         if (!f || !L.has(f, "time")) throw L.err("BAD_VALUE", "Keyframe #" + (i + 1) + " needs `time` and `value`.", "Example: {\"time\": 1, \"value\": [960, 540]}");
         if (!L.has(f, "value")) throw L.err("BAD_VALUE", "Keyframe #" + (i + 1) + " needs a `value`.");
-        var t = L.toTime(f.time, comp, "keyframe time");
+        // Whole frames only: a key between two frames can't be lined up by hand in the timeline.
+        var t = L.snapTime(L.toTime(f.time, comp, "keyframe time"), comp);
+        var fk = "f" + L.frameOf(t, comp);
+        if (seen.hasOwnProperty(fk)) merged.push("#" + (seen[fk] + 1) + " and #" + (i + 1) + " (frame " + L.frameOf(t, comp) + ")");
+        seen[fk] = i;
         p.setValueAtTime(t, L.coerceValue(p, f.value, comp));
         times.push(t);
     }
+    if (merged.length) L.warn("Keyframes " + merged.join(", ") + " fall on the same frame of '" + p.name + "' at " + L.round(comp.frameRate, 3) + " fps; the later value was kept. Space keys at least one frame apart.");
     for (i = 0; i < frames.length; i++) {
         L.applyEasing(p, p.nearestKeyIndex(times[i]), frames[i].easing || easing, frames[i].ease_influence || influence);
     }
@@ -138,7 +143,8 @@ L.register("quick_animate", { undo: true }, function (a) {
         var n = String(L.textProp(layer).value.text).length;
         dur = Math.max(0.5, n * 0.06);
     }
-    var start = L.has(a, "start_time") ? L.toTime(a.start_time, comp, "start_time") : (isOut ? layer.outPoint - dur : layer.inPoint);
+    dur = L.snapLength(dur, comp, 1);
+    var start = L.has(a, "start_time") ? L.snapTime(L.toTime(a.start_time, comp, "start_time"), comp) : L.snapTime(isOut ? layer.outPoint - dur : layer.inPoint, comp, true);
     var end = start + dur, easing = a.easing || "ease", inf = a.ease_influence, touched = [];
     var valueAt = function (p, t) { return p.numKeys ? p.valueAtTime(t, true) : p.value; };
     var keys = function (p, frames) {
@@ -162,7 +168,9 @@ L.register("quick_animate", { undo: true }, function (a) {
         keys(p, [[start, v], [end, L.mulVec(v, 0)]]);
     } else if (anim === "popin") {
         p = tr.property("ADBE Scale"); target = valueAt(p, end);
-        keys(p, [[start, L.mulVec(target, 0)], [start + dur * 0.6, L.mulVec(target, 1.15)], [start + dur * 0.8, L.mulVec(target, 0.95)], [end, target]]);
+        var pop = [[start, L.mulVec(target, 0)], [L.snapTime(start + dur * 0.6, comp, true), L.mulVec(target, 1.15)], [L.snapTime(start + dur * 0.8, comp, true), L.mulVec(target, 0.95)], [end, target]];
+        if (dur < 4 * comp.frameDuration) pop = [pop[0], pop[3]]; // too short for an overshoot
+        keys(p, pop);
     } else if (anim === "slidein" || anim === "slideout") {
         p = tr.property("ADBE Position");
         var dir = a.direction || (anim === "slidein" ? "left" : "right");
@@ -200,8 +208,43 @@ L.register("quick_animate", { undo: true }, function (a) {
     } else {
         throw L.err("BAD_VALUE", "Unknown animation '" + a.animation + "'.", "Use one of: " + L.QUICK_ANIMS.join(", "));
     }
+    var trimmed = (a.trim_layer === undefined || L.toBool(a.trim_layer)) ? L.trimAfterAnim(layer, comp, anim, p, start, end) : null;
     return {
         layer: layer.name, animation: a.animation, start: L.round(start, 3), end: L.round(end, 3),
-        animated: touched, tip: "Inspect with get_layer; adjust with set_keyframes or remove_keyframes."
+        animated: touched, trimmed: trimmed || undefined,
+        layerTime: { inPoint: L.round(layer.inPoint, 3), outPoint: L.round(layer.outPoint, 3) },
+        tip: "Inspect with get_layer; adjust with set_keyframes or remove_keyframes."
     };
 });
+
+/* An entrance leaves the layer invisible before it starts, an exit after it ends: trim the layer
+ * there so its bar in the timeline matches what is on screen. Only when nothing else animates the
+ * property outside the new keys (an expression or other keyframes could make it visible again). */
+L.TRIM_IN = { fadein: 1, scalein: 1, popin: 1, slidein: 1, typewriter: 1 };
+L.TRIM_OUT = { fadeout: 1, scaleout: 1, slideout: 1 };
+L.trimAfterAnim = function (layer, comp, anim, p, start, end) {
+    if (!p || !(L.TRIM_IN[anim] || L.TRIM_OUT[anim])) return null;
+    if (L.safe(function () { return p.expressionEnabled && p.expression !== ""; }, false)) return null;
+    var half = comp.frameDuration / 2;
+    var offscreen = function (t) {
+        if (L.safe(function () { return layer.threeDLayer; }, false)) return false;
+        var b = L.safe(function () { return L.compBounds(layer, t); }, null);
+        return !!b && (b.right <= 0 || b.left >= comp.width || b.bottom <= 0 || b.top >= comp.height);
+    };
+    if (L.TRIM_IN[anim]) {
+        if (start <= layer.inPoint + half || start >= layer.outPoint - half) return null;
+        if (p.numKeys && p.keyTime(1) < start - half) return null;
+        if ((anim === "slidein") && !offscreen(start)) return null;
+        var was = layer.inPoint;
+        L.setInOut(layer, start);
+        return { inPoint: L.round(layer.inPoint, 3), was: L.round(was, 3), note: "The layer was invisible before the animation starts, so it now begins there (trim_layer: false keeps it)." };
+    }
+    // Like Alt+] on the last key: the layer keeps that (invisible) frame and ends right after it.
+    var cut = end + comp.frameDuration;
+    if (cut >= layer.outPoint - half || end <= layer.inPoint + half) return null;
+    if (p.numKeys && p.keyTime(p.numKeys) > end + half) return null;
+    if ((anim === "slideout") && !offscreen(end)) return null;
+    var wasOut = layer.outPoint;
+    layer.outPoint = cut;
+    return { outPoint: L.round(layer.outPoint, 3), was: L.round(wasOut, 3), note: "The layer was invisible after the animation ends, so it now ends there (trim_layer: false keeps it)." };
+};

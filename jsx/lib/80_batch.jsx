@@ -13,12 +13,14 @@ L.register("batch", { undo: true }, function (a) {
             if (stop) break;
             continue;
         }
-        L._warnings = [];
+        L.beginCommand(true);
         try {
             var entry = { index: i + 1, tool: op.command, ok: true, result: c.fn(op.args || {}) };
+            L.flushSnaps();
             if (L._warnings.length) entry.warnings = L._warnings;
             out.push(entry);
         } catch (e) {
+            L._snapped = [];
             out.push({ index: i + 1, tool: op.command, ok: false, error: L.formatError(e) });
             failed++;
             if (stop) break;

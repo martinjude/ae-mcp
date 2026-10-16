@@ -50,9 +50,14 @@ export const inspectTools: ToolDef[] = [
           if (b) projectBrief = b.length > 4000 ? b.slice(0, 4000) + "\n..." : b;
         }
         const ctxDir = aep ? projectDirFor(aep) : null;
+        const refs = ae?.motionReferences;
+        if (refs) delete ae.motionReferences;
         return ok({
           ...base,
           afterEffects: ae,
+          motionReferences: refs?.length
+            ? { comps: refs, tip: "Animations the user made by hand: reuse them with copy_animation {from_layer: '<layer>', layers: [...]} instead of inventing that motion." }
+            : undefined,
           notes: notes.length ? notes : undefined,
           projectContext: ctxDir ? `${ctxDir}/.claude/CLAUDE.md (project memory: brief, snapshot, notes; update with project_notes)` : undefined,
           projectBrief,

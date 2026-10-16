@@ -125,8 +125,9 @@ L.register("text_animator", { undo: true }, function (a) {
         else tp = animProp(anim.property);
         var reverse = L.toBool(a.reverse);
         var dur = L.has(a, "duration") ? L.toTime(a.duration, comp, "duration") : (L.has(anim, "duration") ? L.toTime(anim.duration, comp, "duration") : (preset ? preset.duration : 1));
+        dur = L.snapLength(dur, comp, 1);
         var from = reverse ? anim.to : anim.from, to = reverse ? anim.from : anim.to;
-        var st = L.has(a, "start_time") ? L.toTime(a.start_time, comp, "start_time") : (reverse ? layer.outPoint - dur : layer.inPoint);
+        var st = L.has(a, "start_time") ? L.snapTime(L.toTime(a.start_time, comp, "start_time"), comp) : L.snapTime(reverse ? layer.outPoint - dur : layer.inPoint, comp, true);
         L.setKeys(tp, [{ time: st, value: from }, { time: st + dur, value: to }], comp, a.easing || anim.easing || (preset ? preset.easing : "ease"), a.ease_influence);
         animated = { property: L.propPath(tp), from: from, to: to, start: L.round(st, 3), end: L.round(st + dur, 3) };
     }
@@ -209,19 +210,33 @@ L.pickKeys = function (p, comp, a, useSelected) {
     return out;
 };
 
-/* Move keys to new times, keeping their values, interpolation, easing and spatial tangents. */
-L.moveKeys = function (p, comp, keys, newTimeOf, swap) {
-    var snaps = [], i, half = comp.frameDuration / 2 + 0.0001;
+/* Move keys to new times (on whole frames), keeping their values, interpolation, easing and spatial
+ * tangents. Two keys landing on one frame is an error, unless `merge` (then the later key wins). */
+L.moveKeys = function (p, comp, keys, newTimeOf, swap, merge) {
+    var snaps = [], i, j, half = comp.frameDuration / 2 + 0.0001, dropped = 0;
     for (i = 0; i < keys.length; i++) snaps.push(L.keySnapshot(p, keys[i]));
     var targets = [];
     for (i = 0; i < snaps.length; i++) {
-        var nt = newTimeOf(snaps[i].time);
-        for (var j = 0; j < targets.length; j++) {
-            if (Math.abs(targets[j] - nt) <= half) throw L.err("BAD_VALUE", "Two keyframes would land on the same frame (" + L.round(nt, 3) + "s).", "Use a larger duration/factor.");
+        var nt = L.snapTime(newTimeOf(snaps[i].time), comp, merge);
+        for (j = 0; j < targets.length; j++) {
+            if (targets[j] !== null && Math.abs(targets[j] - nt) <= half) {
+                if (!merge) throw L.err("BAD_VALUE", "Two keyframes would land on the same frame (" + L.round(nt, 3) + "s).", "Use a larger duration/factor.");
+                targets[j] = null; // the earlier key gives way
+                dropped++;
+            }
         }
         targets.push(nt);
     }
-    for (i = keys.length - 1; i >= 0; i--) p.removeKey(keys[i]);
+    if (dropped) {
+        var keptSnaps = [], keptTargets = [];
+        for (i = 0; i < snaps.length; i++) if (targets[i] !== null) { keptSnaps.push(snaps[i]); keptTargets.push(targets[i]); }
+        L.warn(dropped + " keyframe(s) on '" + p.name + "' shared a frame with a later one and were removed.");
+        for (i = keys.length - 1; i >= 0; i--) p.removeKey(keys[i]);
+        snaps = keptSnaps;
+        targets = keptTargets;
+        keys = [];
+    }
+    for (i = keys.length - 1; i >= 0; i--) p.removeKey(keys[i]); // (already removed when keys were merged)
     var replaced = 0;
     for (i = 0; i < snaps.length; i++) {
         var hit = p.numKeys ? p.nearestKeyIndex(targets[i]) : 0;
@@ -295,11 +310,12 @@ L.register("edit_keyframes", { undo: true }, function (a) {
     if (L.has(a, "bezier")) {
         bezier = (typeof a.bezier === "string" && L.EASE_PRESETS[L.norm(a.bezier)]) ? L.EASE_PRESETS[L.norm(a.bezier)] : L.toVector(a.bezier, "bezier", 4, 4);
     }
-    var timeOps = (L.has(a, "shift") ? 1 : 0) + (L.has(a, "scale") || L.has(a, "duration") ? 1 : 0) + (L.toBool(a.reverse) ? 1 : 0);
-    if (timeOps > 1) throw L.err("BAD_VALUE", "Use only one of shift, scale/duration or reverse per call.");
+    var snapOnly = L.toBool(a.snap_to_frames);
+    var timeOps = (L.has(a, "shift") ? 1 : 0) + (L.has(a, "scale") || L.has(a, "duration") ? 1 : 0) + (L.toBool(a.reverse) ? 1 : 0) + (snapOnly ? 1 : 0);
+    if (timeOps > 1) throw L.err("BAD_VALUE", "Use only one of shift, scale/duration, reverse or snap_to_frames per call (the others snap to frames anyway).");
     var doing = timeOps || bezier || L.has(a, "easing") || L.has(a, "interpolation") || L.has(a, "ease_in") || L.has(a, "ease_out") || L.has(a, "roving");
-    if (!doing) throw L.err("NOTHING_TO_DO", "Nothing to change.", "Pass easing, bezier, interpolation, ease_in/ease_out, roving, shift, scale/duration or reverse.");
-    var KIT = KeyframeInterpolationType, results = [];
+    if (!doing) throw L.err("NOTHING_TO_DO", "Nothing to change.", "Pass easing, bezier, interpolation, ease_in/ease_out, roving, shift, scale/duration, reverse or snap_to_frames.");
+    var KIT = KeyframeInterpolationType, results = [], snappedTotal = 0;
     for (var ti = 0; ti < targets.length; ti++) {
         var p = targets[ti].prop;
         if (!p.numKeys) throw L.err("NO_KEYFRAMES", "'" + p.name + "' has no keyframes.", "Add some with set_keyframes.");
@@ -310,7 +326,18 @@ L.register("edit_keyframes", { undo: true }, function (a) {
         // 1. timing
         if (timeOps) {
             var first = times[0], last = times[times.length - 1];
-            if (L.has(a, "shift")) {
+            if (snapOnly) {
+                var off = [];
+                for (i = 0; i < keys.length; i++) if (!L.onFrame(times[i], comp)) off.push(keys[i]);
+                snappedTotal += off.length;
+                if (off.length) L.moveKeys(p, comp, off, function (t) { return t; }, false, true);
+                var was = times;
+                times = [];
+                for (i = 0; i < was.length; i++) {
+                    var nt = L.snapTime(was[i], comp, true);
+                    if (!times.length || Math.abs(times[times.length - 1] - nt) > comp.frameDuration / 2) times.push(nt);
+                }
+            } else if (L.has(a, "shift")) {
                 var dt = L.toTime(a.shift, comp, "shift");
                 times = L.moveKeys(p, comp, keys, function (t) { return t + dt; }, false);
             } else if (L.toBool(a.reverse)) {
@@ -386,7 +413,9 @@ L.register("edit_keyframes", { undo: true }, function (a) {
         results.push({ layer: targets[ti].layer.name, property: L.propPath(p), numKeys: p.numKeys, edited: info });
     }
     if (!results.length) throw L.err("NO_KEYFRAMES", "No matching keyframes to edit.");
-    return { results: results };
+    var res = { results: results };
+    if (snapOnly) res.snappedToFrames = snappedTotal;
+    return res;
 });
 
 /* ================================================================ shape operators */
@@ -540,7 +569,7 @@ L.register("layer_styles", { undo: true }, function (a) {
         if (want && !on) {
             if (!selected) {
                 // Layer menu commands act on the selected layers of the focused composition.
-                var viewer = L.safe(function () { return comp.openInViewer(); }, null);
+                var viewer = L.openInViewer(comp);
                 if (viewer) L.safe(function () { viewer.setActive(); });
                 for (k = 1; k <= comp.numLayers; k++) if (comp.layer(k).selected) comp.layer(k).selected = false;
                 layer.selected = true;
@@ -746,13 +775,18 @@ L.register("arrange_layers", { undo: true }, function (a) {
         else if (order === "random") { for (i = list.length - 1; i > 0; i--) { var r = Math.floor(Math.random() * (i + 1)), tmp = list[i]; list[i] = list[r]; list[r] = tmp; } }
         var base = L.has(a, "start_time") ? L.toTime(a.start_time, comp, "start_time") : list[0].inPoint;
         if (!L.has(a, "start_time")) for (i = 1; i < list.length; i++) base = Math.min(base, list[i].inPoint);
+        base = L.snapTime(base, comp, !L.has(a, "start_time"));
+        // Move each layer so its in point lands on a whole frame (and its start time too).
+        var moveTo = function (ly, t) { ly.startTime = L.snapTime(ly.startTime + (L.snapTime(t, comp, true) - ly.inPoint), comp, true); };
         if (op === "stagger") {
             var step = L.has(a, "step") ? L.toTime(a.step, comp, "step") : 0.1;
-            for (i = 0; i < list.length; i++) list[i].startTime += (base + i * step) - list[i].inPoint;
+            if (Math.abs(step) < comp.frameDuration / 2) step = step < 0 ? -comp.frameDuration : comp.frameDuration;
+            for (i = 0; i < list.length; i++) moveTo(list[i], base + i * step);
+            if (!L.onFrame(step, comp)) L.warn("step " + L.round(step, 4) + "s is not a whole number of frames at " + L.round(comp.frameRate, 3) + " fps, so the gaps alternate; use frames, e.g. '2f' or '3f'.");
         } else {
             var overlap = L.has(a, "overlap") ? L.toTime(a.overlap, comp, "overlap") : 0, next = base;
             for (i = 0; i < list.length; i++) {
-                list[i].startTime += next - list[i].inPoint;
+                moveTo(list[i], next);
                 next = list[i].outPoint - overlap;
             }
         }
