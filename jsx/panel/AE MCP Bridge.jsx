@@ -18,9 +18,14 @@
  * Keep this file ES3 and ASCII-only.
  */
 (function (thisObj) {
-    var PANEL_VERSION = "0.4.0";
+    var PANEL_VERSION = "0.5.0";
     var PROTOCOL = 1;
-    var TICK_MS = 150;
+    /* Every tick runs a script on After Effects' main thread, which disturbs the cursor and drags a little:
+     * tick fast only while Claude is active, slowly otherwise. (The CEP "AE MCP" panel avoids this entirely.) */
+    var TICK_FAST_MS = 250;
+    var TICK_IDLE_MS = 1000;
+    var ACTIVE_MS = 30000;
+    var TICK_MS = TICK_FAST_MS;
     var HEARTBEAT_MS = 1000;
     var CLIENT_STALE_MS = 10000;
     var MAX_LOG = 80;
@@ -286,7 +291,7 @@
             B.lastTickAt = t;
             if (t - (B.lastHeartbeat || 0) >= HEARTBEAT_MS) {
                 B.lastHeartbeat = t;
-                armWatchdog();
+                if (t - (B.lastArmed || 0) >= 4000) { B.lastArmed = t; armWatchdog(); }
                 heartbeat(null);
                 B.clients = readClients();
                 B.sessions = readSessions();
@@ -302,12 +307,28 @@
                 }
             }
             animate();
+            adaptTick(t);
         } catch (e) {
             log("Bridge error: " + e);
         } finally {
             B.inTick = false;
         }
     };
+
+    function isActive(t) {
+        if (B.last && t - B.last.time < ACTIVE_MS) return true;
+        var s = B.sessions || [];
+        for (var i = 0; i < s.length; i++) if (s[i].state === "working" || s[i].state === "planning" || s[i].state === "waiting") return true;
+        return false;
+    }
+
+    function adaptTick(t) {
+        var want = isActive(t) ? TICK_FAST_MS : TICK_IDLE_MS;
+        if (want === TICK_MS) return;
+        TICK_MS = want;
+        if (B.taskId) { try { app.cancelTask(B.taskId); } catch (e) { /* gone */ } }
+        B.taskId = app.scheduleTask("AEMCP_tick()", TICK_MS, true);
+    }
 
     /* ------------------------------------------------------------ keeping the loop alive */
 
@@ -318,7 +339,7 @@
         for (i = 0; i < WATCHDOG_MS.length; i++) B.watchdogIds.push(app.scheduleTask("AEMCP_watchdog()", WATCHDOG_MS[i], false));
     }
 
-    function stale() { return now() - (B.lastTickAt || 0) > 4 * TICK_MS + 1000; }
+    function stale() { return now() - (B.lastTickAt || 0) > 4 * TICK_IDLE_MS + 1000; }
 
     /* Replace the loop task. Cheap and idempotent; logs only when the loop had really stopped. */
     function restartLoop(why) {
@@ -376,6 +397,7 @@
         B.clients = readClients();
         B.sessions = readSessions();
         log("Bridge started (panel " + PANEL_VERSION + ", After Effects " + app.version + ")");
+        log("Tip: the new AE MCP panel (Window > Extensions > AE MCP, `ae-mcp install`) replaces this one: smoother cursor, Claude inside the panel, comments and skills.");
         refreshUI();
     }
 
@@ -603,6 +625,11 @@
         } catch (e) { B.ui = null; }
     }
 
+    function clock(t) {
+        var d = new Date(t);
+        return ("0" + d.getHours()).slice(-2) + ":" + ("0" + d.getMinutes()).slice(-2) + ":" + ("0" + d.getSeconds()).slice(-2);
+    }
+
     function ago(ms) {
         var s = Math.round(ms / 1000);
         return s < 60 ? s + "s ago" : Math.round(s / 60) + " min ago";
@@ -639,7 +666,7 @@
         for (i = 0; i < sessions.length; i++) {
             s = sessions[i];
             if (s.state === "waiting" && t - s.time < SESSION_STALE_MS) { if (!waiting || s.since > waiting.since) waiting = s; }
-            else if (s.state === "working" && t - s.time < SESSION_STALE_MS) { if (!working || s.since > working.since) working = s; }
+            else if ((s.state === "working" || s.state === "planning") && t - s.time < SESSION_STALE_MS) { if (!working || s.since > working.since) working = s; }
             else if (s.state === "idle" && s.finishedAt && t - s.finishedAt < DONE_MS) done = s;
         }
         var last = B.last, lastAt = Math.max(last ? last.time : 0, srvLast ? srvLast.at : 0);
@@ -746,7 +773,7 @@
             setColor(ui.hint, v.color);
             setText(ui.bridgeLine, "Bridge: " + (B.running ? "running" : "stopped") + "   |   Panel " + PANEL_VERSION + "   |   AE " + app.version);
             setText(ui.engineLine, "Engine: " + (B.libVersion ? B.libVersion : "not loaded yet (loads on first command)") + "   |   " + B.processed + " cmds, " + B.errors + " errors");
-            setText(ui.lastLine, B.last ? "Last: " + (B.last.label || B.last.command) + " - " + (B.last.ok ? "ok" : "FAILED") + " (" + B.last.ms + " ms, " + ago(now() - B.last.time) + ")" : "Last: -");
+            setText(ui.lastLine, B.last ? "Last: " + (B.last.label || B.last.command) + " - " + (B.last.ok ? "ok" : "FAILED") + " (" + B.last.ms + " ms, at " + clock(B.last.time) + ")" : "Last: -");
             setText(ui.toggle, B.running ? "Stop" : (launchOnStart() ? "Start + Launch" : "Start"));
             animate();
             syncProject();

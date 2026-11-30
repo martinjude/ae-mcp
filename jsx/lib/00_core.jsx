@@ -502,3 +502,70 @@ L.toPlain = function (v, depth) {
     }
     return o;
 };
+
+/* ---------------------------------------------------------------- JSON + panel entry point */
+
+/* ExtendScript has no JSON. Non-ASCII is escaped so the text survives any transport (evalScript, files). */
+L.quote = function (s) {
+    return "\"" + String(s).replace(/[\\"\u0000-\u001f\u007f-\uffff]/g, function (c) {
+        if (c === "\"") return "\\\"";
+        if (c === "\\") return "\\\\";
+        if (c === "\n") return "\\n";
+        if (c === "\r") return "\\r";
+        if (c === "\t") return "\\t";
+        return "\\u" + ("0000" + c.charCodeAt(0).toString(16)).slice(-4);
+    }) + "\"";
+};
+
+L.stringify = function (v, depth) {
+    depth = depth || 0;
+    if (depth > 60 || v === null || v === undefined) return "null";
+    var t = typeof v, i, parts;
+    if (t === "number") return isFinite(v) ? String(v) : "null";
+    if (t === "boolean") return v ? "true" : "false";
+    if (t === "string") return L.quote(v);
+    if (t === "function") return "null";
+    if (v instanceof Array) {
+        parts = [];
+        for (i = 0; i < v.length; i++) parts.push(L.stringify(v[i], depth + 1));
+        return "[" + parts.join(",") + "]";
+    }
+    parts = [];
+    for (var k in v) {
+        if (!v.hasOwnProperty(k)) continue;
+        var x = v[k];
+        if (x === undefined || typeof x === "function") continue;
+        parts.push(L.quote(String(k)) + ":" + L.stringify(x, depth + 1));
+    }
+    return "{" + parts.join(",") + "}";
+};
+
+/* What the panel shows about the open project (cheap: no scan). */
+L.projectInfo = function () {
+    var out = { name: null, path: null, dirty: false, comp: null };
+    try {
+        if (!app.project) return out;
+        out.name = app.project.file ? File.decode(app.project.file.name) : "Untitled Project";
+        out.path = app.project.file ? app.project.file.fsName : null;
+        out.dirty = !!app.project.dirty;
+        var ai = app.project.activeItem;
+        if (ai && ai instanceof CompItem) out.comp = ai.name;
+    } catch (e) { /* no project */ }
+    return out;
+};
+
+/* Entry point for the CEP panel: one request in, one JSON string out (the panel writes the response file). */
+L.run = function (command, argsJson) {
+    var t0 = new Date().getTime(), resp;
+    try {
+        var args = argsJson ? eval("(" + argsJson + ")") : {};
+        resp = { ok: true, result: command === "__project_info" ? L.projectInfo() : L.dispatch(command, args) };
+    } catch (e) {
+        resp = { ok: false, error: L.formatError(e) };
+    }
+    resp.durationMs = new Date().getTime() - t0;
+    resp.project = L.projectInfo();
+    try { return L.stringify(resp); } catch (e2) {
+        return L.stringify({ ok: false, error: { code: "SERIALIZE_FAILED", message: String(e2) }, durationMs: resp.durationMs });
+    }
+};

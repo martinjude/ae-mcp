@@ -2,7 +2,9 @@ import { z } from "zod";
 import { call, ensureConnected } from "../bridge.js";
 import { getEngine } from "../engine.js";
 import { paths, SERVER_VERSION } from "../paths.js";
+import { commentLine, loadComments } from "../comments-store.js";
 import { briefText, projectDirFor, readNotes, scheduleRefresh } from "../project-context.js";
+import { allSkills } from "../skills.js";
 import { bool, comp, int, layer } from "../schemas.js";
 import { fail, ok, type ToolDef } from "./registry.js";
 
@@ -50,6 +52,15 @@ export const inspectTools: ToolDef[] = [
           if (b) projectBrief = b.length > 4000 ? b.slice(0, 4000) + "\n..." : b;
         }
         const ctxDir = aep ? projectDirFor(aep) : null;
+        let openComments: { count: number; first: string[]; next: string } | undefined;
+        try {
+          const name = ae?.project?.name ?? (aep ? aep.split(/[\\/]/).pop() : null);
+          if (name) {
+            const open = loadComments({ name, path: aep }).comments.filter((c) => c.status === "open");
+            if (open.length) openComments = { count: open.length, first: open.slice(0, 5).map(commentLine), next: "list_comments, do the work, then resolve_comment" };
+          }
+        } catch { /* no comments */ }
+        const skills = allSkills().filter((s) => s.available).map((s) => s.name);
         const refs = ae?.motionReferences;
         if (refs) delete ae.motionReferences;
         return ok({
@@ -62,6 +73,8 @@ export const inspectTools: ToolDef[] = [
           projectContext: ctxDir ? `${ctxDir}/.claude/CLAUDE.md (project memory: brief, snapshot, notes; update with project_notes)` : undefined,
           projectBrief,
           projectNotes,
+          openComments,
+          skills: { available: skills, tip: "get_skill {name} before using a technique or one of the user's plugins." },
         });
       } catch (e) {
         const r = fail(e);

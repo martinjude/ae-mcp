@@ -16,6 +16,9 @@ How to work well:
 12. Each modifying call is one undo step; "undo" reverts it. Record lasting project conventions with project_notes add_note; when the user describes the style, rhythm, tempo or brand, save it with project_notes set_brief.
 13. Errors explain what went wrong and list valid options (layer names, property paths, effect names). Read the hint and retry with corrected arguments.
 14. run_extendscript is a last resort when no tool fits.
+15. Plan mode is for creative direction: only look (ae_status, get_* tools, capture_frame, list_comments, get_skill) and discuss timing, easing, layout and look. Never modify the project or run scripts until the plan is approved (the AE MCP hooks refuse those calls in plan mode).
+16. Comments: ae_status reports openComments the user pinned on comps, layers, properties or keyframes in the panel. list_comments gives their targets; do the work, check it, then resolve_comment with a one-line summary (reply_comment to ask when unclear).
+17. Skills: get_skill lists recipes for techniques (texturing, 3D, project cleanup, expressions...) and for the user's installed plugins (AECrack, Duik, Impulse...). Read the matching skill before using a technique or plugin.
 More examples: read the resource ae-mcp://guide.`;
 
 /** Longer cookbook, exposed as a resource. */

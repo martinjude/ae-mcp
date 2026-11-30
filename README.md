@@ -1,38 +1,78 @@
 # ae-mcp — After Effects MCP server
 
-An MCP (Model Context Protocol) server for Adobe After Effects, made of two parts: a small panel that
-runs inside After Effects and shows whether the connection is live, and a server that MCP clients
-(Claude Code, Claude Desktop and others) launch.
+An MCP (Model Context Protocol) server for Adobe After Effects, made of two parts: a dockable panel
+inside After Effects (**AE MCP**: an MCP console and Claude Code in a terminal tab, with comments, skills
+and an animated robot), and a server that MCP clients (Claude Code, Claude Desktop and others) launch.
 
 ```
-MCP client ──stdio──▶ ae-mcp server ──JSON files──▶ AE MCP Bridge panel ──▶ After Effects
- (Claude…)            (Node, this repo)  bridge folder   (ScriptUI, in AE)     (ExtendScript engine)
+MCP client ──stdio──▶ ae-mcp server ──JSON files──▶ AE MCP panel (CEP) ──evalScript──▶ After Effects
+ (Claude…)            (Node, this repo)  bridge folder   watches the folder      (ExtendScript engine)
 ```
+
+## What's new in 0.5
+
+- **A real panel (CEP) with two tabs.** *MCP*: connection, sessions, permissions, brief, skills, comments,
+  tools and the activity log. *Claude*: Claude Code running inside the panel (xterm.js + node-pty), with
+  one-click prompts (Do the comments, Review this comp, Animate selection, Clean the project...) and Resume.
+- **Smooth cursor.** The old ScriptUI panel ran a script on After Effects' main thread every 150 ms to poll for
+  requests, which made the cursor, hovers and drags feel like something sat on top of After Effects. The new
+  panel waits in its own Node.js (fs.watch) and only asks After Effects to run a script when Claude sends a
+  command. It also keeps running through saves and dialogs, so nothing needs "reviving".
+- **Comments** on comps, layers, properties and keyframes for Claude to work on (see below).
+- **Skills**: texturing, 3D scenes, project cleanup, expressions, kinetic type, UI motion, and recipes for your
+  own tools (AECrack, Duik, Overlord, Impulse, CRT Kit, DitherKit). Add your own from the panel.
+- **Plan mode is for direction**: while planning, Claude can look (inspect, capture frames, read comments and
+  skills) but edits and scripts are refused automatically, so you never get a permission prompt mid-plan.
+  Outside plan mode, every After Effects tool runs without asking by default (`all`).
+- **A livelier robot** on a stage at the top of the panel: it hammers keyframes, sweeps a lens, sketches
+  storyboards while planning, jumps when it needs you, backflips when done, and drops a keyframe on a little
+  timeline for every command. Click it.
 
 ## Setup
 
 ```bash
 npm install && npm run build
 npm link                 # optional: puts the `ae-mcp` command on your PATH
-ae-mcp setup             # installs the panel in every After Effects + registers the server with Claude Code
+ae-mcp setup             # installs the AE MCP panel + registers the server with Claude Code
 ```
 
-`setup` = `install` (copies the panel into every After Effects version it finds) + `link` (registers the
-server with Claude Code once, for **every folder**, and removes old per-folder registrations).
-Without `npm link`, use `node dist/index.js setup`. If the After Effects folder is read-only, `install`
-prints a `sudo cp …` command; you can also install the panel from inside After Effects: **File > Scripts >
-Install ScriptUI Panel…**, then pick `jsx/panel/AE MCP Bridge.jsx`.
+`setup` = `install` + `link` (registers the server with Claude Code once, for **every folder**, and removes
+old per-folder registrations). Without `npm link`, use `node dist/index.js setup`.
+
+`install` links `panel/` into `~/Library/Application Support/Adobe/CEP/extensions/com.aemcp.panel` (`--copy`
+copies it instead), enables unsigned panels (`PlayerDebugMode`) and removes the old ScriptUI panel (if After
+Effects' folder is read-only it prints the `sudo rm` to run). `install --scriptui` installs the legacy ScriptUI
+panel instead.
 
 Then:
-1. In After Effects, open **Preferences > Scripting & Expressions** and enable **Allow Scripts to Write Files and Access Network**.
-2. Restart After Effects and open **Window > AE MCP Bridge.jsx**. Dock it anywhere.
-3. Click **Launch** in the panel. A terminal opens in the project's folder with Claude Code already
-   connected to After Effects. Or, in any terminal: `ae-mcp claude` (extra arguments go to `claude`,
-   e.g. `ae-mcp claude --continue`).
+1. Restart After Effects and open **Window > Extensions > AE MCP**. Dock it anywhere.
+2. Click **▶ Claude in the panel** (or open the **Claude** tab): Claude Code starts in the project's folder,
+   already connected, with your brief, notes, comments and skills. **Terminal** opens it in Terminal.app instead.
+   Or, in any terminal: `ae-mcp claude` (extra arguments go to `claude`, e.g. `ae-mcp claude --continue`).
+
+### Comments for Claude
+
+Select something in After Effects (a composition, layers, properties or keyframes, or project items), click
+**＋ Comment** in the panel and write what should change. The comment remembers the comp, the layer ids, the
+property paths, the selected keyframe times and the playhead. **Go to** puts all of that back on screen.
+Claude sees open comments in `ae_status`, gets their targets with `list_comments` (current names, even if
+layers were renamed or moved), does the work and resolves each one with `resolve_comment` and a summary
+(the robot celebrates). **Send to Claude** asks it to work through them. Stored in `.claude/comments.json`
+next to the project (`ae-mcp comments ...` from a terminal).
+
+### Skills
+
+`get_skill` (and `ae-mcp://skills/<name>`) serves recipes; enabled skills are also copied into the project's
+`.claude/skills/` so Claude Code loads them on demand. Bundled: `texturing`, `3d-scenes`, `project-cleanup`,
+`expressions-toolkit`, `kinetic-type`, `ui-motion`, `aecrack`, `duik-rigging`, `overlord-handoff`,
+`impulse-physics`, `crt-dither-looks`. A skill can declare `requires: <path>, <path>` (with `~` and `*`): it is
+only offered when that script or plugin is installed. Your own skills live in
+`~/Library/Application Support/ae-mcp/skills/<name>/SKILL.md` (Skills… > New skill in the panel), apply to
+every project, and replace a bundled skill with the same name. Turn skills on or off per project in the panel.
 
 The panel's dot shows the connection state: **green** when an MCP client is connected, **orange**
-while it waits for a client, **red** when it can't write files (the preference above), and **gray**
-when the bridge is stopped. Below it, a little 8-bit robot and two lines say what Claude is doing and
+while it waits for a client, **red** when something is wrong, and **gray** when the bridge is stopped.
+Above it, the robot and a bold line say what Claude is doing and
 whether you should keep your hands off (see [Working alongside Claude](#working-alongside-claude)), then
 the AE version, the engine version, and a log of commands in plain words.
 `ae-mcp doctor` checks everything from the terminal, including whether Claude Code is linked.
@@ -59,9 +99,10 @@ the AE version, the engine version, and a log of commands in plain words.
   ```
   `ae-mcp launch claude --dry-run` prints what would run.
 
-### Staying connected when After Effects saves
+### Staying connected when After Effects saves (legacy ScriptUI panel)
 
-After Effects cancels script panels' timers whenever it shows a modal window: saving (the progress
+The AE MCP panel isn't affected: it waits in its own process and After Effects simply runs the next command once
+the dialog closes. With the old ScriptUI panel: After Effects cancels script panels' timers whenever it shows a modal window: saving (the progress
 dialog), Save a Copy, auto-save, alerts, Preferences. The bridge loop is such a timer, so it used to stop
 after every save. Now it comes back on its own:
 - any tool call notices the silence and restarts the loop from outside (AppleScript `DoScriptFile` on
@@ -83,9 +124,13 @@ or with `ae-mcp permissions <mode> [--aep FILE | --dir DIR]`:
 | Mode | What runs without asking |
 |---|---|
 | `ask` | Nothing: Claude Code asks before every After Effects tool. |
-| `standard` (default) | Every After Effects tool except `run_extendscript` and `project_file` (open/new/save as). |
-| `all` | Every After Effects tool. |
+| `standard` | Every After Effects tool except `run_extendscript` and `project_file` (open/new/save as). |
+| `all` (default) | Every After Effects tool. |
 | `yolo` | Everything, including shell commands and file edits (Claude Code `bypassPermissions`). |
+
+In **plan mode** (Shift+Tab in Claude Code) a `PreToolUse` hook lets the tools that only look run without asking
+and refuses the others (edits, `run_extendscript`, `project_file`, renders) with a reason, so planning stays about
+direction and never interrupts you with a permission prompt. Saving the brief and replying to comments stay allowed.
 
 The mode is stored in the project's `.claude/settings.json` (only the `after-effects` rules and the bypass
 setting are changed; your own rules stay). Launch applies it. Unsaved projects and new ones use the
@@ -180,7 +225,7 @@ up the comp with placeholders for you to animate.
 
 ## Built for smaller models
 
-- **46 focused tools** with plain-language descriptions, enums, defaults and examples. The server
+- **50 focused tools** with plain-language descriptions, enums, defaults and examples. The server
   also sends usage instructions at initialization, the resource `ae-mcp://guide` holds a cookbook, and
   5 MCP prompts (`review_composition`, `animate_title`, `lower_third`, `explain_project`, `motion_references`)
   appear as slash commands in Claude Code (`/mcp__after-effects__review_composition`).
@@ -236,7 +281,6 @@ Ideas not built yet, roughly by value:
 - Essential Graphics: add properties to the panel, export `.mogrt`.
 - Footage: replace, interpret (fps, alpha, loop), relink missing files, collect/reduce project.
 - `.ffx` animation presets: browse the preset folders and apply them.
-- A prompt box in the panel that runs headless `claude -p` and shows the answer in After Effects.
 - Activity hooks for sessions not started by ae-mcp (an opt-in `ae-mcp hooks` that adds them to the user settings).
 - Dynamic `ae://` resources (project tree, comp details), and audio-to-keyframes.
 
@@ -257,9 +301,12 @@ npm run test:live   # runs every tool in a real After Effects (panel open), in a
   add a `ToolDef` with the same name in `src/tools`, and a label for the panel in `src/activity.ts`.
 - Engine code that writes times goes through `L.snapTime` (frame grid); in points through `L.setInOut`
   (After Effects 2026 drags the out point along when a synthetic layer's in point changes).
-- The robot lives in `src/sprites.ts` (20x16 pixel grids); `node -e "import('./dist/sprites.js').then(m =>
-  require('fs').writeFileSync('sheet.png', m.spriteSheet()))"` renders every frame on one sheet.
+- The panel lives in `panel/` (CEP: `index.html`, `js/panel.js` bridge + state, `console.js` MCP tab, `agent.js`
+  Claude tab, `comments.js`, `mascot.js` the robot on a canvas). Debug it in Chrome at `localhost:8092`
+  (`panel/.debug`); reload with right-click > Reload. `dist/pty-host.js` runs Claude in a pseudo-terminal with
+  the user's Node (node-pty, python3 fallback).
+- The legacy ScriptUI panel's robot lives in `src/sprites.ts` (20x16 pixel grids).
 - `dist/hook.js` is the Claude Code hook (kept free of MCP imports so it starts fast); it writes
-  `bridge/sessions/<session>.json`.
+  `bridge/sessions/<session>.json` and answers `PreToolUse` in plan mode (read-only tools come from `readonly-tools.json`).
 - Bridge folder: `~/Library/Application Support/ae-mcp/bridge` (macOS) or `%APPDATA%\ae-mcp\bridge`
   (Windows). Override it with `AEMCP_HOME`.

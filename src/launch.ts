@@ -6,14 +6,15 @@ import { writeInstallInfo } from "./bridge.js";
 import { CLAUDE_INSTALL_HINT, childEnv, claudeHasServer, claudeStatus, resolveBin } from "./clients.js";
 import { getEngine } from "./engine.js";
 import { hookScript, paths, readConfig, SERVER_NAME, SERVER_VERSION, serverSpec } from "./paths.js";
-import { defaultPermissionMode, ensureProjectContext, isProjectDir, type PermissionMode, readPermissionMode, RISKY_TOOLS } from "./project-context.js";
+import { type ContextResult, defaultPermissionMode, ensureProjectContext, isProjectDir, type PermissionMode, readPermissionMode, RISKY_TOOLS } from "./project-context.js";
+import "./skills.js"; // copies the enabled skills into .claude/skills when the project context is written
 import { allTools } from "./tools/index.js";
 import { BAD, DOT, OK } from "./term.js";
 
 /*
  * `ae-mcp launch <claude|custom>`: start an assistant with After Effects already wired up.
- * In a terminal it runs in place; with --new-window (what the AE panel uses) it opens a terminal
- * window and returns at once. This code must never call the bridge: when the panel runs it,
+ * In a terminal it runs in place; with --new-window it opens a terminal window and returns at once.
+ * The panel's Claude tab runs it through dist/pty-host.js, which uses planLaunch(). This code must never call the bridge: when the panel runs it,
  * After Effects is blocked in system.callSystem until we exit, so a bridge call would deadlock.
  */
 
@@ -26,6 +27,7 @@ export interface LaunchOptions {
   aep?: string;
   newWindow: boolean;
   dryRun: boolean;
+  json?: boolean;
   passthrough: string[];
 }
 
@@ -44,7 +46,16 @@ export function permissionModeFor(o: { aep?: string }, cwd: string): PermissionM
 export function permissionArgs(mode: PermissionMode): string[] {
   if (mode === "yolo") return ["--permission-mode", "bypassPermissions"];
   if (mode === "ask") return [];
+  if (mode === "all") return ["--allowedTools", `mcp__${SERVER_NAME}`];
   return ["--allowedTools", allowedToolRules(mode).join(",")];
+}
+
+/** Names of the tools that only look; the plan-mode hook (dist/hook.js) reads them from this file. */
+export function writeReadonlyTools() {
+  try {
+    mkdirSync(paths.root, { recursive: true });
+    writeFileSync(paths.readonlyTools, JSON.stringify(allTools.filter((t) => t.readOnly).map((t) => t.name)) + "\n", "utf8");
+  } catch { /* the hook has a built-in list */ }
 }
 
 /**
@@ -53,8 +64,11 @@ export function permissionArgs(mode: PermissionMode): string[] {
  */
 export function hookSettings() {
   const q = (s: string) => `"${s.replace(/"/g, '\\"')}"`;
-  const on = (event: string) => [{ hooks: [{ type: "command", command: `${q(process.execPath)} ${q(hookScript)} ${event}`, timeout: 10 }] }];
-  return { hooks: Object.fromEntries(["SessionStart", "UserPromptSubmit", "Notification", "Stop", "SessionEnd"].map((e) => [e, on(e)])) };
+  const cmd = (event: string) => ({ type: "command", command: `${q(process.execPath)} ${q(hookScript)} ${event}`, timeout: 10 });
+  const hooks: Record<string, unknown[]> = Object.fromEntries(["SessionStart", "UserPromptSubmit", "Notification", "Stop", "SessionEnd"].map((e) => [e, [{ hooks: [cmd(e)] }]]));
+  // Plan mode: After Effects tools that only look run without asking; the others are refused (see hook.ts).
+  hooks.PreToolUse = [{ matcher: `mcp__${SERVER_NAME}__.*`, hooks: [cmd("PreToolUse")] }];
+  return { hooks };
 }
 
 function writeHookSettings() {
@@ -74,6 +88,8 @@ export function parseLaunchArgs(argv: string[]): LaunchOptions {
     else if (a === "--new-window") opts.newWindow = true;
     else if (a === "--here") opts.newWindow = false;
     else if (a === "--dry-run") opts.dryRun = true;
+    else if (a === "--json") opts.json = true;
+    else if (a === "--cols" || a === "--rows") i++; // pty-host options
     else if (a in ASSISTANTS) opts.client = a as AssistantId;
     else if (a.startsWith("-")) throw new Error(`Unknown option ${a}. Put options for the assistant after "--".`);
     else throw new Error(`Unknown assistant "${a}". Use: ${Object.keys(ASSISTANTS).join(", ")}.`);
@@ -83,15 +99,19 @@ export function parseLaunchArgs(argv: string[]): LaunchOptions {
 
 const isDir = (p?: string) => { try { return !!p && statSync(p).isDirectory(); } catch { return false; } };
 
-function workingDir(o: LaunchOptions): string {
+export function workingDir(o: LaunchOptions): string {
   if (isDir(o.cwd)) return o.cwd!;
   if (o.aep && isDir(dirname(o.aep))) return dirname(o.aep);
   const w = readConfig().workingDir?.replace(/^~(?=$|[\\/])/, homedir());
   return isDir(w) ? w! : homedir();
 }
 
-interface Plan {
+export interface Plan {
+  client: AssistantId;
   label: string;
+  cwd: string;
+  /** Extra environment variables. */
+  env: Record<string, string>;
   /** Executable checked with `command -v` in new-window scripts (null for custom shell commands). */
   bin: string | null;
   /** Absolute fallback when the terminal's PATH lacks it. */
@@ -106,6 +126,7 @@ interface Plan {
 
 function planFor(o: LaunchOptions, cwd: string): Plan {
   const notes: string[] = [];
+  const base = { client: o.client, cwd, env: {} as Record<string, string> };
   if (o.client === "custom") {
     const tpl = readConfig().customCommand?.trim();
     if (!tpl) throw new Error(`No custom command set. Add one in the AE panel (Setup...) or as "customCommand" in ${paths.config}.`);
@@ -114,7 +135,7 @@ function planFor(o: LaunchOptions, cwd: string): Plan {
     const q = process.platform === "win32" ? cmdq : shq;
     const sub: Record<string, string> = { node: spec.command, server: spec.args[0], mcpConfig: paths.mcpConfig, cwd };
     const shell = tpl.replace(/\{(node|server|mcpConfig|cwd)\}/g, (_, k) => q(sub[k])) + (o.passthrough.length ? " " + o.passthrough.map(shq).join(" ") : "");
-    return { label: ASSISTANTS.custom, bin: null, binPath: null, args: [], shell, installHint: "", notes };
+    return { ...base, label: ASSISTANTS.custom, bin: null, binPath: null, args: [], shell, installHint: "", notes };
   }
   const st = claudeStatus(null);
   const args = [...o.passthrough];
@@ -129,7 +150,20 @@ function planFor(o: LaunchOptions, cwd: string): Plan {
   args.push(...permissionArgs(mode));
   // Activity hooks for the panel ("Claude is working... / needs you / done"), unless the user passes their own --settings.
   if (!o.passthrough.includes("--settings")) args.push("--settings", paths.claudeSettings);
-  return { label: ASSISTANTS.claude, bin: "claude", binPath: resolveBin("claude"), args, installHint: CLAUDE_INSTALL_HINT, notes, mode };
+  return { ...base, label: ASSISTANTS.claude, bin: "claude", binPath: resolveBin("claude"), args, installHint: CLAUDE_INSTALL_HINT, notes, mode };
+}
+
+/** Everything a launch needs, without starting anything: used by `launch` and the panel's terminal (pty-host). */
+export function planLaunch(o: LaunchOptions): { plan: Plan; ctx: ContextResult | null } {
+  const cwd = workingDir(o);
+  if (!o.dryRun) {
+    writeInstallInfo();
+    writeReadonlyTools();
+    getEngine();
+    if (o.client === "claude") try { writeHookSettings(); } catch { /* the session still works without activity hooks */ }
+  }
+  const ctx = o.aep && !o.dryRun ? ensureProjectContext(o.aep) : null;
+  return { plan: planFor(o, cwd), ctx };
 }
 
 function shq(s: string) {
@@ -200,17 +234,13 @@ export async function runLaunch(argv: string[]): Promise<number> {
   let o: LaunchOptions;
   try { o = parseLaunchArgs(argv); } catch (e: any) { console.error(`${BAD} ${e.message}`); return 2; }
   if (!argv.includes("--here") && !argv.includes("--new-window") && !process.stdout.isTTY) o.newWindow = true;
-  const cwd = workingDir(o);
-
-  if (!o.dryRun) {
-    writeInstallInfo();
-    getEngine();
-    if (o.client === "claude") try { writeHookSettings(); } catch { /* the session still works without activity hooks */ }
+  let plan: Plan, ctx: ContextResult | null;
+  try { ({ plan, ctx } = planLaunch(o)); } catch (e: any) { console.error(`${BAD} ${e.message}`); return 1; }
+  const cwd = plan.cwd;
+  if (o.json) {
+    console.log(JSON.stringify({ plan, context: ctx }, null, 2));
+    return 0;
   }
-  const ctx = o.aep && !o.dryRun ? ensureProjectContext(o.aep) : null;
-
-  let plan: Plan;
-  try { plan = planFor(o, cwd); } catch (e: any) { console.error(`${BAD} ${e.message}`); return 1; }
 
   if (o.newWindow) {
     const win = process.platform === "win32";

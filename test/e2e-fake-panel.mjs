@@ -2,7 +2,7 @@
 // Runs in an isolated AEMCP_HOME, so it never touches a real After Effects session.
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { spawnSync } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
@@ -59,6 +59,9 @@ function startFakePanel() {
       if (!existsSync(join(bridge, "engine", req.engineVersion + ".jsx"))) resp = { ok: false, error: { code: "ENGINE_MISSING", message: "no engine file" } };
       else if (req.command === "status") resp = { ok: true, result: { aeVersion: "26.5x12", language: "fr_FR", project: { name: "Test.aep", path: aep }, compositions: ["Main"], motionReferences: motionRefs } };
       else if (req.command === "project_snapshot") resp = { ok: true, result: snapshot() };
+      else if (req.command === "project_info") resp = { ok: true, result: { name: "Test.aep", path: aep, dirty: false, comp: "Main" } };
+      else if (req.command === "comment_target") resp = { ok: true, result: { kind: "layer", label: "Main \u203a Title @ 0:00:01:00", comp: { id: 7, name: "Main" }, time: 1, layers: [{ id: 42, index: 1, name: "Title" }] } };
+      else if (req.command === "comment_locate") resp = { ok: true, result: { targets: req.args.targets.map(() => ({ found: true, comp: "Main", layers: [{ index: 2, name: "Title (renamed)" }] })) } };
       else if (req.command === "batch") resp = { ok: true, result: { ran: req.args.operations.length, total: req.args.operations.length, failed: 0, results: req.args.operations.map((o, i) => ({ index: i + 1, tool: o.command, ok: true, result: { echo: o.args } })) } };
       else if (req.command === "capture_frames") {
         for (const f of req.args.output_paths) {
@@ -110,7 +113,7 @@ try {
 
   console.log("\nWithout After Effects");
   let r = await client.callTool({ name: "ae_status", arguments: {} });
-  check(!r.isError && /"connected": false/.test(text(r)) && /AE MCP Bridge/.test(text(r)), "ae_status explains how to connect");
+  check(!r.isError && /"connected": false/.test(text(r)) && /Window > Extensions > AE MCP/.test(text(r)), "ae_status explains how to connect");
   const t0 = Date.now();
   r = await client.callTool({ name: "get_composition", arguments: {} });
   check(r.isError && /NOT_CONNECTED/.test(text(r)) && Date.now() - t0 < 1000, "tools fail fast with NOT_CONNECTED");
@@ -180,7 +183,7 @@ try {
   for (let i = 0; i < 40 && !existsSync(md); i++) await sleep(50); // ae_status refreshes it in the background
   check(existsSync(md) && /Main \| 1920x1080 \| 25 \| 10s/.test(readFileSync(md, "utf8")) && /Inter-Bold/.test(readFileSync(md, "utf8")), "ae_status creates .claude/CLAUDE.md with a snapshot");
   const settings = JSON.parse(readFileSync(join(projDir, ".claude", "settings.json"), "utf8"));
-  check(settings.permissions.allow.includes("mcp__after-effects") && settings.permissions.ask.includes("mcp__after-effects__run_extendscript") && settings.permissions.ask.includes("mcp__after-effects__project_file"), "settings.json pre-approves the server, risky tools still ask");
+  check(settings.permissions.allow.includes("mcp__after-effects") && !settings.permissions.ask, "settings.json pre-approves every After Effects tool (default: all)");
   check(existsSync(join(projDir, ".claude", "skills", "after-effects", "SKILL.md")), "the cookbook is installed as a project skill");
   check(/\*\*Motion references\*\*/.test(readFileSync(md, "utf8")) && /Click \(scale, 0-0.28s: UI button press\)/.test(readFileSync(md, "utf8")), "the snapshot lists motion references");
   r = await client.callTool({ name: "project_notes", arguments: { operation: "add_note", text: "Titles use Inter Bold, white." } });
@@ -211,6 +214,34 @@ try {
   check(/projectBrief/.test(text(r)) && /Snappy/.test(text(r)), "ae_status returns the project brief");
   check(readFileSync(md, "utf8").indexOf("ae-mcp:begin brief") < readFileSync(md, "utf8").indexOf("ae-mcp:begin snapshot"), "the brief comes before the snapshot");
 
+  console.log("\nComments");
+  const cliEnv = { ...process.env, AEMCP_HOME: home };
+  // async: the fake panel runs in this process and must keep serving while the CLI waits for it
+  const co = await new Promise((res) => execFile(process.execPath, [join(root, "dist", "index.js"), "comments", "add", "--text", "Make this entrance snappier", "--json"], { encoding: "utf8", env: cliEnv }, (err, stdout) => res({ stdout })));
+  let cj = {};
+  try { cj = JSON.parse(co.stdout || "{}"); } catch { console.log(co.stdout); }
+  check(cj.ok && cj.result.comment.n === 1 && cj.result.comment.target.layers[0].name === "Title", "the panel's CLI adds a comment on the selection");
+  check(existsSync(join(projDir, ".claude", "comments.json")), "comments are stored next to the project");
+  r = await client.callTool({ name: "ae_status", arguments: {} });
+  check(/openComments/.test(text(r)) && /snappier/.test(text(r)), "ae_status reports open comments");
+  r = await client.callTool({ name: "list_comments", arguments: {} });
+  check(!r.isError && /Title \(renamed\)/.test(text(r)) && /"n": 1/.test(text(r)), "list_comments returns where the target is now");
+  r = await client.callTool({ name: "resolve_comment", arguments: { comment: "#1", summary: "Entrance is now 8 frames with overshoot" } });
+  const stored = JSON.parse(readFileSync(join(projDir, ".claude", "comments.json"), "utf8")).projects["Test.aep"].comments[0];
+  check(!r.isError && stored.status === "resolved" && /8 frames/.test(stored.replies[0].text), "resolve_comment resolves it with a summary");
+  r = await client.callTool({ name: "resolve_comment", arguments: { comment: 9, summary: "x" } });
+  check(r.isError && /No comment 9/.test(text(r)), "an unknown comment is reported");
+
+  console.log("\nSkills");
+  mkdirSync(join(home, "skills", "needs-plugin"), { recursive: true });
+  writeFileSync(join(home, "skills", "needs-plugin", "SKILL.md"), "---\nname: needs-plugin\ndescription: test\nrequires: /nonexistent/plugin.jsx\n---\nbody\n");
+  r = await client.callTool({ name: "get_skill", arguments: {} });
+  check(!r.isError && /"texturing"/.test(text(r)) && /"project-cleanup"/.test(text(r)) && /needs-plugin \(needs/.test(text(r)), "get_skill lists bundled skills and hides missing plugins");
+  r = await client.callTool({ name: "get_skill", arguments: { name: "texturing" } });
+  check(!r.isError && /Grain/.test(text(r)), "get_skill returns a recipe");
+  await client.callTool({ name: "project_notes", arguments: { operation: "refresh" } });
+  check(existsSync(join(projDir, ".claude", "skills", "texturing", "SKILL.md")) && !existsSync(join(projDir, ".claude", "skills", "needs-plugin")), "available skills are synced into the project");
+
   check(seen.every((q) => q.protocol === 1 && /^[0-9a-f]{12}$/.test(q.engineVersion)), "every request names protocol + engine version");
 
   console.log("\nPanel robot (sprites)");
@@ -234,7 +265,7 @@ console.log("\nCLI");
 const cli = (...args) => spawnSync(process.execPath, [join(root, "dist", "index.js"), ...args], { encoding: "utf8", env: { ...process.env, AEMCP_HOME: home } });
 mkdirSync(home, { recursive: true });
 let out = cli("launch", "claude", "--new-window", "--dry-run", "--cwd", projDir);
-check(out.status === 0 && out.stdout.includes(`cd '${projDir}'`) && /--allowedTools \S*mcp__after-effects__batch/.test(out.stdout) && !/run_extendscript/.test(out.stdout), "launch script cds into the project and pre-approves safe tools only");
+check(out.status === 0 && out.stdout.includes(`cd '${projDir}'`) && /--allowedTools mcp__after-effects(\s|$)/m.test(out.stdout), "launch script cds into the project and pre-approves every After Effects tool (default: all)");
 check(/claude --version|BIN=|command -v claude/.test(out.stdout), "launch script checks that claude is installed");
 out = cli("launch", "nope");
 check(out.status === 2 && /Unknown assistant/.test(out.stderr), "launch rejects unknown assistants");
@@ -252,7 +283,7 @@ st = settings2();
 check(out.status === 0 && !st.permissions.defaultMode && !(st.permissions.allow ?? []).includes("mcp__after-effects") && st.permissions.ask.includes("mcp__after-effects") && st.permissions.allow.includes("Bash(ls:*)"), "permissions ask removes the pre-approval");
 check(!/--allowedTools|--permission-mode/.test(cli("launch", "claude", "--new-window", "--dry-run", "--cwd", pdir).stdout), "launch in an 'ask' project pre-approves nothing");
 out = cli("permissions", "all", "--dir", pdir);
-check(/run_extendscript/.test(cli("launch", "claude", "--new-window", "--dry-run", "--cwd", pdir).stdout) && !settings2().permissions.ask, "permissions all pre-approves every tool");
+check(/--allowedTools mcp__after-effects(\s|$)/m.test(cli("launch", "claude", "--new-window", "--dry-run", "--cwd", pdir).stdout) && !settings2().permissions.ask, "permissions all pre-approves every tool");
 out = cli("permissions", "standard", "--dir", pdir);
 check(/Permissions for Perm Job.aep: standard/.test(cli("permissions", "--dir", pdir).stdout) && settings2().permissions.ask.includes("mcp__after-effects__project_file"), "permissions standard; show reports the mode");
 out = cli("permissions", "nope", "--dir", pdir);
@@ -293,9 +324,35 @@ out = cli("launch", "claude", "--new-window", "--dry-run", "--cwd", projDir);
 check(out.stdout.includes("--settings") && out.stdout.includes("claude-settings.json"), "launched Claude Code sessions load the activity hooks (--settings)");
 const hs = (await import(join(root, "dist", "launch.js"))).hookSettings();
 check(["SessionStart", "UserPromptSubmit", "Notification", "Stop", "SessionEnd"].every((e) => /hook\.js" /.test(hs.hooks[e][0].hooks[0].command)), "hook settings cover the session lifecycle");
+check(hs.hooks.PreToolUse && hs.hooks.PreToolUse[0].matcher === "mcp__after-effects__.*", "hook settings guard After Effects tools (PreToolUse)");
+
+console.log("\nPlan mode");
+const decision = (h) => { try { return JSON.parse(h.stdout).hookSpecificOutput; } catch { return null; } };
+hook("UserPromptSubmit", { session_id: "p-1", cwd: projDir, permission_mode: "plan" });
+check(JSON.parse(readFileSync(join(home, "bridge", "sessions", "p-1.json"), "utf8")).state === "planning", "a prompt in plan mode marks the session planning");
+let d = decision(hook("PreToolUse", { session_id: "p-1", permission_mode: "plan", tool_name: "mcp__after-effects__get_layer", tool_input: {} }));
+check(d && d.permissionDecision === "allow", "plan mode: looking tools run without a prompt");
+d = decision(hook("PreToolUse", { session_id: "p-1", permission_mode: "plan", tool_name: "mcp__after-effects__run_extendscript", tool_input: { code: "1" } }));
+check(d && d.permissionDecision === "deny" && /Plan mode is for creative direction/.test(d.permissionDecisionReason), "plan mode: scripts are refused with a reason (no prompt)");
+d = decision(hook("PreToolUse", { session_id: "p-1", permission_mode: "plan", tool_name: "mcp__after-effects__set_layer", tool_input: {} }));
+check(d && d.permissionDecision === "deny", "plan mode: edits are refused");
+d = decision(hook("PreToolUse", { session_id: "p-1", permission_mode: "plan", tool_name: "mcp__after-effects__batch", tool_input: { operations: [{ tool: "get_layer" }, { tool: "get_composition" }] } }));
+check(d && d.permissionDecision === "allow", "plan mode: a batch of looking tools is allowed");
+d = decision(hook("PreToolUse", { session_id: "p-1", permission_mode: "plan", tool_name: "mcp__after-effects__project_notes", tool_input: { operation: "set_brief" } }));
+check(d && d.permissionDecision === "allow", "plan mode: saving the brief is allowed");
+h = hook("PreToolUse", { session_id: "p-1", permission_mode: "default", tool_name: "mcp__after-effects__set_layer", tool_input: {} });
+check(h.status === 0 && h.stdout === "" && JSON.parse(readFileSync(join(home, "bridge", "sessions", "p-1.json"), "utf8")).state === "working", "outside plan mode the hook stays silent (normal permissions)");
 
 out = cli("help");
 check(out.status === 0 && /ae-mcp link/.test(out.stdout) && /ae-mcp claude/.test(out.stdout), "help lists link and claude");
+out = cli("launch", "claude", "--json", "--cwd", projDir);
+const lj = JSON.parse(out.stdout || "{}");
+check(out.status === 0 && lj.plan && lj.plan.cwd === projDir && lj.plan.args.includes("--settings"), "launch --json describes the session (used by the panel's terminal)");
+out = cli("tools", "--json");
+check(out.status === 0 && JSON.parse(out.stdout).some((t) => t.name === "list_comments" && t.readOnly), "tools --json lists the tools for the panel");
+out = cli("info", "--json", "--dir", projDir);
+const ij = JSON.parse(out.stdout || "{}");
+check(out.status === 0 && ij.project && ij.permissions.mode && ij.skills.some((x) => x.name === "texturing"), "info --json describes the project for the panel");
 rmSync(home, { recursive: true, force: true });
 
 if (failures) { console.error(`\n${failures} check(s) failed`); process.exit(1); }

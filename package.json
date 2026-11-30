@@ -1,7 +1,7 @@
 {
   "name": "ae-mcp",
-  "version": "0.4.0",
-  "description": "Model Context Protocol server for Adobe After Effects, with an in-app bridge panel.",
+  "version": "0.5.0",
+  "description": "Model Context Protocol server for Adobe After Effects, with a dockable panel: MCP console, embedded Claude Code terminal, comments on layers, skills and an animated robot.",
   "type": "module",
   "bin": {
     "ae-mcp": "dist/index.js"
@@ -10,10 +10,14 @@
   "files": [
     "dist",
     "jsx",
+    "panel",
+    "skills",
+    "scripts/vendor.mjs",
     "README.md"
   ],
   "scripts": {
-    "build": "tsc -p tsconfig.json",
+    "build": "tsc -p tsconfig.json && node scripts/vendor.mjs",
+    "postinstall": "node scripts/vendor.mjs",
     "check:jsx": "node scripts/check-jsx.mjs",
     "test": "npm run build && npm run check:jsx && node test/e2e-fake-panel.mjs",
     "install-panel": "node dist/index.js install",
@@ -26,12 +30,15 @@
   "license": "MIT",
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.1",
+    "node-pty": "^1.1.0",
     "pngjs": "^7.0.0",
     "zod": "^3.25.0"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",
     "@types/pngjs": "^6.0.5",
+    "@xterm/addon-fit": "^0.10.0",
+    "@xterm/xterm": "^5.5.0",
     "acorn": "^8.15.0",
     "typescript": "^5.6.0"
   }

@@ -8,6 +8,7 @@ import { ensureSprites } from "./sprites.js";
 
 /** Heartbeat the panel writes about once per second. */
 export interface PanelHeartbeat {
+  closed?: boolean;
   protocol: number;
   panelVersion: string;
   aeVersion: string;
@@ -23,7 +24,15 @@ export interface PanelHeartbeat {
   project: string | null;
   /** After Effects .app (macOS) or Support Files folder (Windows), panel 0.3+. */
   appPath?: string | null;
+  /** "cep" for the HTML panel (0.5+): its timers survive dialogs, so it never needs reviving. */
+  host?: "cep" | "scriptui";
+  projectPath?: string | null;
+  comp?: string | null;
+  queued?: number;
 }
+
+/** The CEP panel keeps running while After Effects shows dialogs; only the ScriptUI panel gets paused. */
+export const isCep = (p: PanelHeartbeat | null | undefined) => p?.host === "cep";
 
 export type ConnectionState = "connected" | "busy" | "stopped" | "not_responding" | "never_started";
 
@@ -47,7 +56,7 @@ export class BridgeError extends Error {
 }
 
 const FRESH_MS = 4000;
-const OPEN_PANEL = 'In After Effects, open Window > "AE MCP Bridge.jsx" (install it first with `ae-mcp install` if it is not in the Window menu).';
+const OPEN_PANEL = "In After Effects, open Window > Extensions > AE MCP (install it first with `ae-mcp install`, then restart After Effects).";
 
 function readJson<T>(file: string): T | null {
   for (let attempt = 0; attempt < 3; attempt++) {
@@ -79,6 +88,15 @@ export function connection(): Connection {
   const age = Date.now() - panel.time;
   if (panel.busy && age < 6 * 60 * 60 * 1000) {
     return { state: "busy", panel, heartbeatAgeMs: age, message: `After Effects is busy: ${panel.busy.label ?? `running "${panel.busy.command}"`}.` };
+  }
+  if (age > FRESH_MS && isCep(panel)) {
+    return {
+      state: "not_responding",
+      panel,
+      heartbeatAgeMs: age,
+      message: panel.closed ? "The AE MCP panel was closed." : `The AE MCP panel has not responded for ${Math.round(age / 1000)}s (After Effects closed or the panel was reloaded).`,
+      fix: OPEN_PANEL,
+    };
   }
   if (age > FRESH_MS) {
     const problem = reviveProblem();
@@ -124,7 +142,7 @@ export async function ensureConnected(waitMs = 12_000): Promise<Connection> {
   let conn = connection();
   const deadline = Date.now() + waitMs;
   // A dialog may still be open (e.g. Save a Copy): retry every few seconds until the deadline.
-  while (conn.state === "not_responding" && conn.panel?.running && Date.now() < deadline) {
+  while (conn.state === "not_responding" && conn.panel?.running && !isCep(conn.panel) && Date.now() < deadline) {
     const r = await reviveBridge(conn.panel, conn.heartbeatAgeMs, true);
     if (r === "unavailable" || r === "denied" || r === "not_needed") break;
     await waitForHeartbeat(readPanel, Math.min(3000, Math.max(0, deadline - Date.now())));
@@ -174,7 +192,7 @@ async function send<T>(command: string, args: Record<string, unknown>, opts: Cal
   const id = `${Date.now()}-${process.pid}-${String(++seq).padStart(5, "0")}`;
   const reqFile = join(paths.requests, `${id}.json`);
   const resFile = join(paths.responses, `${id}.json`);
-  writeAtomic(reqFile, JSON.stringify({ id, protocol: PROTOCOL, engineVersion: engine.version, command, args, label: act.label, kind: act.kind, sentAt: Date.now() }));
+  writeAtomic(reqFile, JSON.stringify({ id, protocol: PROTOCOL, engineVersion: engine.version, command, args, label: act.label, kind: act.kind, client: clientName, sentAt: Date.now() }));
 
   const timeoutMs = opts.timeoutMs ?? 30_000;
   const started = Date.now();
@@ -199,7 +217,7 @@ async function send<T>(command: string, args: Record<string, unknown>, opts: Cal
         `After Effects did not answer "${command}" within ${Math.round(timeoutMs / 1000)}s.`,
         unclaimed
           ? "The panel never picked the request up. Check that After Effects is not showing a dialog and that the AE MCP Bridge panel says 'Connected'."
-          : "After Effects is still working on it (long render or heavy project). Check After Effects before retrying.",
+          : "After Effects is still working on it (long render, heavy project) or is showing a dialog (Save, alerts, Preferences). Check After Effects before retrying.",
       );
     }
     // The panel only ticks when AE is idle; if it stopped beating and never claimed our request, try to
@@ -253,13 +271,19 @@ function watchBridge() {
   if (watching) return;
   const c = connection();
   if (c.state === "connected") return reviveSucceeded();
-  if (c.state !== "not_responding" || !c.panel?.running) return;
+  if (c.state !== "not_responding" || !c.panel?.running || isCep(c.panel)) return;
   if ((c.heartbeatAgeMs ?? 0) < 6000) return;
   if (Date.now() - lastActivityAt() > BACKGROUND_REVIVE_MS && !turnInProgress()) return;
   watching = true;
   reviveBridge(c.panel, c.heartbeatAgeMs)
     .catch(() => "failed")
     .finally(() => { watching = false; });
+}
+
+/** For one-shot CLI commands that talk to After Effects: don't show up as a connected client. */
+export function quietPresence() {
+  clientName = "ae-mcp CLI";
+  process.on("exit", () => { try { unlinkSync(serverFile()); } catch { /* gone */ } });
 }
 
 /** Advertise this server to the panel (it shows "Connected: <client>") and clean stale files. */
@@ -282,7 +306,7 @@ export function startPresence() {
 }
 
 /** Features of this server's CLI that the panel can rely on (it calls `launch` and `link`). */
-export const CLI_FEATURES = ["launch", "link", "permissions", "brief"];
+export const CLI_FEATURES = ["launch", "link", "permissions", "brief", "info", "tools", "comments", "skills", "pty"];
 
 export function writeInstallInfo() {
   try {

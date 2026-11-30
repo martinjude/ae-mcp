@@ -88,7 +88,8 @@ function run(cmd: string, args: string[], shell = false): Promise<{ code: number
  * After Effects is still busy with a dialog. `urgent` (a tool call is waiting) retries every 3 s.
  */
 export async function reviveBridge(panel: PanelHeartbeat | null, ageMs: number | null, urgent = false): Promise<ReviveResult> {
-  if (!panel || !panel.running || panel.busy || ageMs === null || ageMs < 4000) return "not_needed";
+  // The CEP panel (host "cep") keeps running through dialogs and saves: nothing to revive.
+  if (!panel || !panel.running || panel.busy || (panel as any).host === "cep" || ageMs === null || ageMs < 4000) return "not_needed";
   const prev = readState();
   if (prev?.denied && Date.now() - prev.time < 10 * 60_000) return "denied"; // retry later: the user may have allowed it since
   const recent = prev && Date.now() - prev.time < 5 * 60_000 ? prev.attempts : 0;

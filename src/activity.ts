@@ -19,6 +19,7 @@ export interface Activity {
 const READ_ONLY = new Set([
   "status", "project_snapshot", "get_selection", "get_project", "get_composition", "get_layer", "get_properties",
   "list_effects", "list_fonts", "capture_frame", "capture_frames",
+  "project_info", "comment_target", "comment_locate", "comment_focus",
 ]);
 
 const short = (v: unknown, max = 32) => {
@@ -81,6 +82,10 @@ function labelFor(command: string, a: Record<string, any>): string {
     case "render_composition": return a.list_templates ? "Listing render templates" : "Rendering (After Effects is busy until it finishes)";
     case "undo": return `Undoing ${a.steps ?? 1} step(s)`;
     case "run_extendscript": return "Running a custom script";
+    case "project_info": return "Checking the open project";
+    case "comment_target": return "Reading your selection for a comment";
+    case "comment_locate": return "Finding what the comments point at";
+    case "comment_focus": return "Showing a comment's target";
     case "batch": {
       const ops: { command?: string }[] = Array.isArray(a.operations) ? a.operations : [];
       const names = [...new Set(ops.map((o) => words(o.command)))];
