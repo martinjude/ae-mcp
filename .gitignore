@@ -4,3 +4,6 @@ dist/
 
 # Not tracking the aep file
 /testing
+
+# Illustrator mockups of the panel (kept local)
+design/

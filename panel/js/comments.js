@@ -1,8 +1,11 @@
 /*
- * Comments: notes pinned on what is selected in After Effects (a comp, layers, properties, keyframes or
- * project items) for Claude to work on. Adding, replying, resolving and "Go to" go through the server
- * CLI (`ae-mcp comments ...`). The list is read straight from the store: .claude/comments.json next to
- * the saved .aep, or <ae-mcp folder>/comments/<name>.json for unsaved projects.
+ * Comments tab: notes pinned on what is selected in After Effects (a comp, layers, properties, keyframes or
+ * project items) for Claude to work on. Adding, replying, resolving and showing a comment's target go
+ * through the server CLI (`ae-mcp comments ...`). The list is read straight from the store:
+ * .claude/comments.json next to the saved .aep, or <ae-mcp folder>/comments/<name>.json for unsaved projects.
+ *
+ * The composer reads the selection when the tab opens, when you start typing (if it is a few seconds old)
+ * and with "Use selection": never on a timer, so After Effects isn't asked to run scripts in the background.
  */
 (function () {
   "use strict";
@@ -11,7 +14,8 @@
   var $ = X.$, state = X.state, fs = X.fs, path = X.path;
 
   var filter = "open", data = null, lastMtime = 0, lastFile = null, busy = false, replyOpen = null;
-  var target = null, prevStatus = {};
+  var target = null, targetAt = 0, prevStatus = {};
+  var known = null; /* {file, max}: the highest comment number seen, to notice new comments */
 
   /* Same rule as src/comments-store.ts storeLocation(). */
   function store() {
@@ -72,10 +76,19 @@
     var ul = $("comments");
     ul.innerHTML = "";
     var list = data ? data.comments : [];
-    var open = 0;
-    for (var i = 0; i < list.length; i++) if (list[i].status === "open") open++;
-    $("comments-count").textContent = open ? String(open) : "";
-    $("comments-sub").textContent = list.length ? open + " open · " + (list.length - open) + " resolved" : "";
+    var open = 0, ns = [];
+    for (var i = 0; i < list.length; i++) { if (list[i].status === "open") open++; ns.push(list[i].n); }
+    var count = $("comments-count");
+    count.textContent = open ? String(open) : "";
+    /* a new comment landed (from the panel or Claude): Bit glances at the tab and the count pops */
+    var max = ns.length ? Math.max.apply(null, ns) : 0;
+    if (known && known.file === lastFile && max > known.max) {
+      count.classList.remove("pop");
+      void count.offsetWidth;
+      count.classList.add("pop");
+      X.emit("commentAdded", { n: max });
+    }
+    known = { file: lastFile, max: max };
     $("comments-send").disabled = !open;
     var shown = list.filter(function (c) { return filter === "all" || c.status === filter; });
     shown.sort(function (a, b) { return a.status === b.status ? b.n - a.n : (a.status === "open" ? -1 : 1); });
@@ -93,9 +106,12 @@
       '<div class="pin"></div><div class="comment-body">' +
       '<div class="comment-meta"><span class="on"></span><span class="when"></span></div>' +
       '<div class="comment-text"></div><ul class="replies"></ul>' +
-      '<div class="comment-actions"><button data-a="goto" class="goto" type="button">Go to</button><button data-a="reply" type="button">Reply</button><button data-a="status" type="button"></button><button data-a="delete" type="button">Delete</button></div>' +
+      '<div class="comment-actions"><button data-a="reply" type="button">Reply</button><button data-a="status" type="button"></button><button data-a="delete" type="button">Delete</button></div>' +
       "</div>";
-    li.querySelector(".pin").textContent = c.n;
+    li.title = "Click to show it in After Effects";
+    var pin = li.querySelector(".pin");
+    if (c.status === "open") { pin.textContent = c.n; pin.classList.add("unread"); }
+    else { pin.classList.add("done"); pin.title = "#" + c.n + " resolved"; }
     var t = c.target || {};
     li.querySelector(".on").textContent = kindLabel(t.kind) + " · " + (t.label || "project");
     li.querySelector(".on").title = t.label || "";
@@ -116,7 +132,7 @@
       if (a === "status") { e.stopPropagation(); run([c.status === "open" ? "resolve" : "reopen", String(c.n)]); return; }
       if (a === "delete") { e.stopPropagation(); if (window.confirm("Delete comment #" + c.n + "?")) run(["delete", String(c.n)]); return; }
       if (a === "reply") { e.stopPropagation(); replyBox(li, c); return; }
-      if (a === "goto" || e.target.tagName !== "BUTTON") run(["focus", String(c.n)], null, function (r) { if (r && r.warning) X.toast(r.warning); });
+      if (e.target.tagName !== "BUTTON") run(["focus", String(c.n)], null, function (r) { if (r && r.warning) X.toast(r.warning); });
     });
     if (replyOpen === c.id) setTimeout(function () { replyBox(li, c); }, 0);
     return li;
@@ -143,33 +159,32 @@
 
   /* ------------------------------------------------------------------ composer */
 
-  function showTarget() {
+  function showTarget(message) {
     var el = $("comment-target");
+    if (message) { el.textContent = message; return; }
     if (!target) { el.textContent = "Reading the selection…"; return; }
-    el.innerHTML = '<span class="kind"></span><b></b>';
+    el.innerHTML = 'On:<span class="kind"></span><b></b>';
     el.querySelector(".kind").textContent = kindLabel(target.kind);
-    el.querySelector("b").textContent = target.label;
+    el.querySelector("b").textContent = target.label || "the project";
+    el.title = (target.label || "") + "\nSelect something else in After Effects, then click Use selection.";
   }
 
+  /** Read what is selected in After Effects (one short script). */
   function grab() {
+    if (!state.running) { showTarget("Start the bridge (Studio > Connection) to comment on the selection."); return; }
     target = null;
     showTarget();
     X.cli(["comments", "target", "--json"], function (err, out, json) {
       if (!json || !json.ok) {
-        $("comment-target").textContent = json && json.error ? json.error.message : "Couldn't read the selection (is the bridge running?)";
+        showTarget(json && json.error ? json.error.message : "Couldn't read the selection (is the bridge running?)");
         return;
       }
       target = json.result;
+      targetAt = Date.now();
       showTarget();
     });
   }
-
-  function openComposer() {
-    $("composer").hidden = false;
-    $("comment-text").focus();
-    grab();
-  }
-  function closeComposer() { $("composer").hidden = true; }
+  function grabIfStale() { if (!target || Date.now() - targetAt > 4000) grab(); }
 
   function add() {
     var text = $("comment-text").value.trim();
@@ -181,19 +196,16 @@
     }
     run(args, null, function (r) {
       $("comment-text").value = "";
-      closeComposer();
       X.toast("Comment #" + r.comment.n + " on " + (r.comment.target.label || "the project") + ".");
-      X.emit("commentAdded", r.comment);
     });
   }
 
-  $("comment-btn").addEventListener("click", openComposer);
-  $("composer-close").addEventListener("click", closeComposer);
   $("comment-regrab").addEventListener("click", grab);
   $("comment-add").addEventListener("click", add);
+  $("comment-text").addEventListener("focus", grabIfStale);
   $("comment-text").addEventListener("keydown", function (e) {
     if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); add(); }
-    if (e.key === "Escape") closeComposer();
+    if (e.key === "Escape") e.target.blur();
   });
   $("comments-send").addEventListener("click", function () {
     if (!X.agent) return;
@@ -208,7 +220,8 @@
     });
   }
 
-  X.on("project", function () { prevStatus = {}; load(true); });
+  X.on("project", function () { prevStatus = {}; known = null; target = null; load(true); if (state.tab === "comments") grab(); });
+  X.on("tab", function (t) { if (t === "comments") grabIfStale(); });
   X.on("tick", function () { load(false); });
   X.on("ready", function () { load(true); });
 })();

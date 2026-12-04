@@ -7,67 +7,56 @@
   <link rel="stylesheet" href="css/panel.css">
 </head>
 <body>
-  <!-- The robot lives on this stage. It shrinks to a strip on the Claude tab so the terminal gets the room. -->
-  <header class="hero" id="hero">
-    <div class="stage-wrap" id="stage-wrap" title="Click me!">
-      <canvas id="stage"></canvas>
+  <!-- Bit, the 8-bit robo-skull, left of the status card (design/panel_ui.ai) -->
+  <header class="top" id="status">
+    <div class="stage" id="stage" title="Bit, your After Effects agent's mood">
+      <canvas id="bit" width="140" height="98" aria-hidden="true"></canvas>
     </div>
-    <div class="status-row">
-      <span class="dot" id="dot"></span>
-      <div class="status-text">
-        <div class="title"><span id="title">Starting…</span><span class="subtitle" id="subtitle"></span></div>
-        <div class="activity" id="activity"></div>
-      </div>
-      <button class="fab" id="comment-btn" type="button" title="Comment on what is selected in After Effects (comp, layers, properties or keyframes)">＋ Comment</button>
+    <div class="status-card" id="status-card">
+      <div class="title"><span class="dot" id="dot"></span><span id="title">Starting…</span></div>
+      <div class="activity" id="activity"></div>
+      <div class="subtitle" id="subtitle"></div>
     </div>
   </header>
   <div class="workbar" id="workbar"></div>
 
   <nav class="tabs" role="tablist">
-    <button class="tab-btn active" data-tab="mcp" type="button">MCP <span class="count" id="comments-count"></span></button>
+    <button class="tab-btn active" data-tab="studio" type="button">Studio</button>
     <button class="tab-btn" data-tab="claude" type="button">Claude <span class="badge" id="claude-badge"></span></button>
+    <button class="tab-btn" data-tab="comments" type="button">Comments <span class="count" id="comments-count"></span></button>
   </nav>
 
   <main>
-    <!-- ============================================================ MCP (console) -->
-    <section class="tab-page active" id="tab-mcp">
+    <!-- ============================================================ STUDIO -->
+    <section class="tab-page active" id="tab-studio">
       <div class="card session">
         <div class="card-head"><span>Session</span><span class="muted small" id="project-label"></span></div>
         <div class="row">
-          <button class="primary grow" id="start-session" type="button">▶ Claude in the panel</button>
-          <button id="resume-session" type="button" title="Continue the most recent conversation in this folder (claude --continue)">↺ Resume</button>
-          <button id="open-terminal" type="button" title="Open Claude Code in Terminal instead">Terminal</button>
-        </div>
-        <div class="row">
+          <label class="field"><span>Conversation</span>
+            <select id="conversation">
+              <option value="new">New conversation</option>
+              <option value="resume">Resume last (--continue)</option>
+            </select>
+          </label>
           <label class="field"><span>Permissions</span><select id="perm"></select></label>
         </div>
         <div class="hint" id="perm-help"></div>
         <div class="folder" id="folder" title="Open in Finder"></div>
+        <div class="row">
+          <button class="primary grow" id="start-session" type="button">▶ Start in Claude tab</button>
+          <button id="open-terminal" type="button" title="Open Claude Code in Terminal instead">Terminal</button>
+        </div>
         <ul class="sessions" id="sessions"></ul>
       </div>
 
       <div class="card">
-        <div class="card-head"><span>Project memory</span><span class="muted small">what Claude knows</span></div>
+        <div class="card-head"><span>Memory</span><span class="muted small">what Claude knows</span></div>
         <div class="memory-grid">
-          <button id="open-brief" type="button"><b>Brief</b><small id="brief-sub">style, rhythm, brand</small></button>
+          <button id="open-brief" type="button"><b>Brief</b><small id="brief-sub">this project</small></button>
+          <button id="open-notes" type="button"><b>CLAUDE.md</b><small id="notes-sub">notes &amp; snapshot</small></button>
           <button id="open-skills" type="button"><b>Skills</b><small id="skills-sub">techniques</small></button>
-          <button id="open-notes" type="button"><b>CLAUDE.md</b><small>notes &amp; snapshot</small></button>
         </div>
       </div>
-
-      <details class="card" id="comments-card" open>
-        <summary><span>Comments</span><span class="muted small" id="comments-sub"></span></summary>
-        <div class="row filters">
-          <div class="seg" id="comment-filter">
-            <button data-f="open" class="active" type="button">Open</button>
-            <button data-f="resolved" type="button">Resolved</button>
-            <button data-f="all" type="button">All</button>
-          </div>
-          <span class="grow"></span>
-          <button id="comments-send" type="button" title="Ask Claude to work through the open comments">Send to Claude ➜</button>
-        </div>
-        <ul class="comments" id="comments"></ul>
-      </details>
 
       <details class="card" id="tools-card">
         <summary><span>Tools</span><span class="muted small" id="tools-count"></span></summary>
@@ -83,7 +72,7 @@
           <button id="test" type="button" title="Run a round trip through After Effects' scripting engine">Test</button>
           <button id="copy" type="button" title="Copy the command that registers this server with Claude Code">Copy setup</button>
           <label class="auto"><input type="checkbox" id="autostart"> Start automatically</label>
-          <label class="auto"><input type="checkbox" id="animate"> Animate the robot</label>
+          <label class="auto"><input type="checkbox" id="animate"> Animations</label>
         </div>
       </details>
 
@@ -99,8 +88,7 @@
       <div class="agent-bar">
         <div class="chips" id="chips"></div>
         <div class="agent-actions">
-          <button id="term-resume" type="button" title="Restart and continue the last conversation (--continue)">↺</button>
-          <button id="term-restart" type="button" title="Start a new session">⟳</button>
+          <button id="term-restart" type="button" title="Restart: a new conversation">↻</button>
           <button id="term-stop" type="button" title="End the session">■</button>
         </div>
       </div>
@@ -118,26 +106,32 @@
         </div>
       </div>
     </section>
+
+    <!-- ============================================================ COMMENTS -->
+    <section class="tab-page" id="tab-comments">
+      <div class="composer">
+        <div class="target" id="comment-target" title="What the comment points at: the selection in After Effects">Select a comp, layers, properties or keyframes in After Effects.</div>
+        <textarea id="comment-text" rows="3" placeholder="What should change? e.g. “Make this entrance snappier”  (⌘↩ to add)"></textarea>
+        <div class="row">
+          <button class="primary" id="comment-add" type="button">+ Comment</button>
+          <span class="grow"></span>
+          <button id="comments-send" type="button" title="Ask Claude to work through the open comments">Send to Claude →</button>
+        </div>
+      </div>
+      <div class="row filters">
+        <div class="seg" id="comment-filter">
+          <button data-f="open" class="active" type="button">Open</button>
+          <button data-f="resolved" type="button">Resolved</button>
+          <button data-f="all" type="button">All</button>
+        </div>
+        <span class="grow"></span>
+        <button class="link plain" id="comment-regrab" type="button" title="Point the comment at what is selected in After Effects now">↻ Use selection</button>
+      </div>
+      <ul class="comments" id="comments"></ul>
+    </section>
   </main>
 
-  <!-- comment composer -->
-  <div class="sheet" id="composer" hidden>
-    <div class="sheet-head">
-      <button class="link" id="composer-close" type="button">✕</button>
-      <div class="sheet-title">New comment</div>
-      <button class="primary" id="comment-add" type="button">Add</button>
-    </div>
-    <div class="sheet-body">
-      <div class="target-box">
-        <div class="target" id="comment-target">Reading the selection…</div>
-        <button class="link" id="comment-regrab" type="button" title="Use what is selected in After Effects now">↻ use current selection</button>
-      </div>
-      <textarea id="comment-text" rows="4" placeholder="What should change? e.g. “Make this entrance snappier, overshoot a bit”  (⌘↩ to add)"></textarea>
-      <div class="hint">Select a composition, layers, properties or keyframes in After Effects first. Claude sees the comment with <code>list_comments</code>, does the work and resolves it.</div>
-    </div>
-  </div>
-
-  <!-- editors (brief, skills) slide over everything -->
+  <!-- editors (brief, notes, skills) slide over everything -->
   <div class="sheet" id="sheet" hidden>
     <div class="sheet-head">
       <button class="link" id="sheet-close" type="button">✕</button>
@@ -150,10 +144,11 @@
 
   <div class="toast" id="toast" hidden></div>
 
+  <script src="js/bit-sprites.js"></script>
   <script src="js/panel.js"></script>
-  <script src="js/mascot.js"></script>
   <script src="js/console.js"></script>
   <script src="js/agent.js"></script>
   <script src="js/comments.js"></script>
+  <script src="js/mascot.js"></script>
 </body>
 </html>

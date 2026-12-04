@@ -440,11 +440,21 @@ export function writeBrief(t: ProjectTarget, patch: Brief, replace = false): str
 /** The "Notes" section of a project's CLAUDE.md (without its heading), or null. */
 export function readNotes(aepPath: string): string | null {
   const dir = projectDirFor(aepPath);
-  const txt = dir ? claudeMdText(dir) : null;
+  return dir ? readNotesIn(dir) : null;
+}
+
+/**
+ * The "Notes" section of the CLAUDE.md in a project folder (without its heading), or null. Sections the
+ * user added after it are included unless `onlyNotes` (the panel's notes editor only edits the bullets).
+ */
+export function readNotesIn(dir: string, onlyNotes = false): string | null {
+  const txt = claudeMdText(dir);
   if (!txt) return null;
   const i = txt.indexOf(`\n${NOTES_HEADING}`);
   if (i < 0) return null;
-  const body = txt.slice(i + NOTES_HEADING.length + 1).replace(/<!--[\s\S]*?-->/g, "").trim();
+  const rest = txt.slice(i + NOTES_HEADING.length + 1);
+  const next = onlyNotes ? rest.indexOf("\n## ") : -1;
+  const body = (next < 0 ? rest : rest.slice(0, next)).replace(/<!--[\s\S]*?-->/g, "").trim();
   return body || null;
 }
 
@@ -463,6 +473,79 @@ export function addNote(aepPath: string, text: string): string {
   else txt = txt.slice(0, next).replace(/\s*$/, "\n") + line + "\n" + txt.slice(next);
   writeFileSync(f, txt, "utf8");
   return f;
+}
+
+export interface Note { date: string | null; text: string }
+
+/** Split the Notes section into its "- YYYY-MM-DD: text" bullets (other lines join the bullet above). */
+export function parseNotes(body: string | null): Note[] {
+  const notes: Note[] = [];
+  for (const raw of (body ?? "").split("\n")) {
+    const line = raw.trim();
+    if (!line) continue;
+    const m = line.match(/^[-*]\s+(?:(\d{4}-\d{2}-\d{2}):\s*)?([\s\S]*)$/);
+    if (m) notes.push({ date: m[1] ?? null, text: m[2].trim() });
+    else if (notes.length) notes[notes.length - 1].text += ` ${line}`;
+    else notes.push({ date: null, text: line });
+  }
+  return notes;
+}
+
+/**
+ * Replace the bullets of the Notes section (what the panel's notes editor saves). Notes without a date get
+ * today's; empty ones are dropped. Anything after the next "## " heading is kept.
+ */
+export function writeNotes(t: ProjectTarget, notes: Note[]): string {
+  const ctx = ensureContext(t);
+  if (!ctx) throw new Error("Project context files are turned off (projectContext: false / AEMCP_PROJECT_CONTEXT=0).");
+  let txt = readFileSync(ctx.claudeMd, "utf8");
+  if (!txt.includes(`\n${NOTES_HEADING}`)) txt = txt.replace(/\s*$/, `\n\n${NOTES_HEADING}\n`);
+  const start = txt.indexOf(`\n${NOTES_HEADING}`) + 1;
+  const bodyStart = start + NOTES_HEADING.length;
+  const next = txt.indexOf("\n## ", bodyStart);
+  const end = next < 0 ? txt.length : next;
+  const comment = txt.slice(bodyStart, end).match(/<!--[\s\S]*?-->/)?.[0] ?? "<!-- Decisions, conventions and preferences for this project, newest last. -->";
+  const today = stamp().slice(0, 10);
+  const lines = notes
+    .map((n) => ({ date: n.date && /^\d{4}-\d{2}-\d{2}$/.test(n.date) ? n.date : today, text: String(n.text ?? "").trim().replace(/\s*\n\s*/g, " ") }))
+    .filter((n) => n.text)
+    .map((n) => `- ${n.date}: ${n.text}`);
+  const section = `\n${comment}\n${lines.join("\n")}${lines.length ? "\n" : ""}`;
+  txt = txt.slice(0, bodyStart) + section + (next < 0 ? "" : txt.slice(end));
+  writeFileSync(ctx.claudeMd, txt, "utf8");
+  return ctx.claudeMd;
+}
+
+/** The generated snapshot block as titled groups of plain lines (tables become "a · b · c" rows). */
+export function snapshotSections(dir: string): { title: string; lines: string[] }[] {
+  const txt = claudeMdText(dir);
+  if (!txt) return [];
+  const a = txt.indexOf(SNAP_BEGIN), b = txt.indexOf(SNAP_END);
+  if (a < 0 || b < a) return [];
+  const body = txt.slice(txt.indexOf("\n", a) + 1, b).replace(/^## Project snapshot\s*/m, "").trim();
+  const plain = (s: string) => s.replace(/\*\*|`/g, "").replace(/^_|_$/g, "").replace(/\\\|/g, "|").trim();
+  const out: { title: string; lines: string[] }[] = [];
+  for (const chunk of body.split(/\n\s*\n/)) {
+    const rows = chunk.split("\n").map((l) => l.trim()).filter(Boolean);
+    if (!rows.length) continue;
+    let title = "Project", lines = rows;
+    const head = rows[0].match(/^\*\*([^*]+)\*\*:?\s*(.*)$/);
+    if (head) {
+      title = head[1].trim();
+      lines = head[2] ? [head[2], ...rows.slice(1)] : rows.slice(1);
+    } else if (rows[0].startsWith(">")) title = "Note";
+    const clean: string[] = [];
+    for (const l of lines) {
+      if (/^\|?\s*-{3}/.test(l) || /^\|\s*Composition\s*\|/.test(l)) continue; // table header and rule
+      if (l.startsWith("|")) clean.push(l.replace(/^\||\|$/g, "").split(/(?<!\\)\|/).map((c) => plain(c)).filter((c) => c && c !== "-").join(" · "));
+      else clean.push(plain(l.replace(/^>\s*/, "").replace(/^-\s+/, "")));
+    }
+    if (head && /^\(.*\)$/.test(clean[0] ?? "")) title += ` ${clean.shift()}`;
+    // a table is its own paragraph after its "**Heading**" line
+    if (!head && rows[0].startsWith("|") && out.length) { out[out.length - 1].lines.push(...clean.filter(Boolean)); continue; }
+    out.push({ title, lines: clean.filter(Boolean) });
+  }
+  return out;
 }
 
 /* ------------------------------------------------------------------ background refresh */

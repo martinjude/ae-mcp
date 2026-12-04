@@ -1,7 +1,7 @@
 /*
- * MCP tab (console): session launcher, permissions, project memory (brief, skills, CLAUDE.md), the MCP
- * tools, live Claude sessions and the activity log. Everything goes through the server CLI, so the
- * logic stays in src/ and updates with the server.
+ * Studio tab: session launcher (new or resumed conversation, permissions, folder), project memory editors
+ * (brief, notes in CLAUDE.md, skills), the MCP tools, live Claude sessions and the activity log. Everything
+ * goes through the server CLI, so the logic stays in src/ and updates with the server.
  */
 (function () {
   "use strict";
@@ -32,7 +32,7 @@
     sel.appendChild(o);
   }
 
-  var MODE_LABELS = { ask: "Ask every time", standard: "Standard (scripts ask)", all: "All After Effects tools", yolo: "YOLO (nothing asks)" };
+  var MODE_LABELS = { ask: "Ask every time", standard: "Standard (scripts ask)", all: "All AE tools", yolo: "YOLO (nothing asks)" };
 
   function renderInfo() {
     if (!info) return;
@@ -40,13 +40,14 @@
     perm.innerHTML = "";
     for (var i = 0; i < info.permissions.modes.length; i++) option(perm, info.permissions.modes[i], MODE_LABELS[info.permissions.modes[i]] || info.permissions.modes[i]);
     perm.value = info.permissions.mode;
-    $("perm-help").textContent = info.permissions.help[info.permissions.mode] + (info.project ? "" : " (default for unsaved projects)") +
-      " In plan mode Claude only looks: edits and scripts wait for the plan to be approved.";
-    var folder = info.project ? info.project.dir : (state.project.name ? "Save the project to give it a folder (brief, notes, comments)" : "No project open");
+    $("perm-help").textContent = info.permissions.help[info.permissions.mode] + (info.project ? "" : " (default for unsaved projects)");
+    $("perm-help").title = "In plan mode Claude only looks: edits and scripts wait for the plan to be approved.";
+    var folder = info.project ? info.project.dir : (state.project.name ? "Save the project to give it a project folder" : "No project open");
     $("folder").textContent = "‎" + folder;
     $("folder").title = info.project ? "Open " + info.project.dir + " in Finder" : folder;
     $("project-label").textContent = info.project ? info.project.title : (state.project.name ? state.project.name + " (unsaved)" : "");
-    $("brief-sub").textContent = info.project ? (info.briefFilled ? "filled" : "empty: fill it!") : "save the project first";
+    $("brief-sub").textContent = info.project ? (info.briefFilled ? "this project" : "empty: fill it!") : "save the project first";
+    $("notes-sub").textContent = info.project ? "notes & snapshot" : "save the project first";
     $("open-brief").disabled = !info.project;
     $("open-notes").disabled = !info.project;
     var on = 0, total = 0;
@@ -67,13 +68,12 @@
     });
   });
 
+  /* New conversation, or resume the last one in this folder (claude --continue) */
+  $("conversation").value = X.pref("conversation") === "resume" ? "resume" : "new";
+  $("conversation").addEventListener("change", function (e) { X.pref("conversation", e.target.value); });
   $("start-session").addEventListener("click", function () {
     X.showTab("claude");
-    if (X.agent) X.agent.start(false);
-  });
-  $("resume-session").addEventListener("click", function () {
-    X.showTab("claude");
-    if (X.agent) X.agent.start(true);
+    if (X.agent) X.agent.start($("conversation").value === "resume");
   });
   $("open-terminal").addEventListener("click", function () {
     X.cli(["launch", "claude", "--new-window"].concat(aepArgs()), function (err, out) {
@@ -115,7 +115,8 @@
       tools = json;
       var ro = 0;
       for (var i = 0; i < tools.length; i++) if (tools[i].readOnly) ro++;
-      $("tools-count").textContent = tools.length + " tools · " + ro + " read-only";
+      $("tools-count").textContent = tools.length + " tools";
+      $("tools-count").title = ro + " of them only look (read-only)";
       renderTools();
     });
   }
@@ -127,7 +128,7 @@
       if (q && (t.name + " " + t.title + " " + t.description).toLowerCase().indexOf(q) < 0) continue;
       var li = document.createElement("li");
       li.innerHTML = '<span class="cat"></span><b></b> <span class="muted"></span><p></p>';
-      li.querySelector(".cat").textContent = t.readOnly ? "looks" : "changes";
+      li.querySelector(".cat").textContent = t.category + (t.readOnly ? " · read" : "");
       if (t.readOnly) li.querySelector(".cat").classList.add("ro");
       li.querySelector("b").textContent = t.name;
       li.querySelector(".muted").textContent = t.title || "";
@@ -184,17 +185,24 @@
           ta.addEventListener("input", autosize);
           d.appendChild(l);
           d.appendChild(ta);
-          if (s.key === "rhythm") {
-            var bpm = document.createElement("input");
-            bpm.type = "text";
-            bpm.placeholder = "Tempo in BPM (optional), e.g. 124";
-            bpm.value = json.bpm || "";
-            d.appendChild(bpm);
-            fields.bpm = bpm;
-          }
           body.appendChild(d);
           fields[s.key] = ta;
           autosize.call(ta);
+          if (s.key === "rhythm") {
+            /* the tempo: Claude places keyframes on beats (60 / BPM s) */
+            var t = document.createElement("div");
+            t.className = "sec";
+            var tl = document.createElement("label");
+            tl.textContent = "Tempo (BPM)";
+            var bpm = document.createElement("input");
+            bpm.type = "text";
+            bpm.placeholder = "Optional, e.g. 120: Claude places keyframes on the beat";
+            bpm.value = json.bpm || "";
+            t.appendChild(tl);
+            t.appendChild(bpm);
+            body.appendChild(t);
+            fields.bpm = bpm;
+          }
         }
       }, function () {
         var patch = {};
@@ -215,9 +223,78 @@
     });
   });
 
-  $("open-notes").addEventListener("click", function () {
-    if (info && info.project) X.openPath(X.path.join(info.project.dir, ".claude", "CLAUDE.md"));
-  });
+  /* Notes: the dated conventions Claude keeps in CLAUDE.md (project_notes add_note), editable here, and
+     the snapshot of the project it refreshes (read-only). */
+  function openNotes() {
+    if (!state.project.path) { X.toast("Save the project first: the notes live in .claude/CLAUDE.md next to it."); return; }
+    X.cli(["notes", "--aep", state.project.path, "--json"], function (err, out, json) {
+      if (!json) { X.toast("Couldn't read the notes: " + (err ? err.message : out), true); return; }
+      var rows = [];
+      openSheet("Project notes", json._file, function (body) {
+        var p = document.createElement("div");
+        p.className = "hint";
+        p.textContent = "Conventions and decisions Claude keeps for this project, newest last, and the snapshot of the project it refreshes at each session. Empty a note to delete it.";
+        body.appendChild(p);
+        function noteField(n) {
+          var d = document.createElement("div");
+          d.className = "sec";
+          var l = document.createElement("label");
+          l.textContent = n ? "Note" : "New note";
+          if (n && n.date) { var w = document.createElement("span"); w.className = "when"; w.textContent = "· " + n.date; l.appendChild(w); }
+          var ta = document.createElement("textarea");
+          ta.rows = 1;
+          ta.placeholder = n ? "" : "A convention Claude should keep, e.g. “Titles enter on the beat”.";
+          ta.value = n ? n.text : "";
+          ta.addEventListener("input", autosize);
+          d.appendChild(l);
+          d.appendChild(ta);
+          body.appendChild(d);
+          rows.push({ date: n ? n.date : null, ta: ta });
+          autosize.call(ta);
+        }
+        for (var i = 0; i < json.notes.length; i++) noteField(json.notes[i]);
+        noteField(null);
+        if (json.snapshot && json.snapshot.length) {
+          for (var k = 0; k < json.snapshot.length; k++) {
+            var sn = json.snapshot[k], d = document.createElement("div");
+            d.className = "sec";
+            var l = document.createElement("label");
+            l.textContent = "Snapshot · " + sn.title;
+            var w = document.createElement("span");
+            w.className = "when";
+            w.textContent = "(auto)";
+            l.appendChild(w);
+            var box = document.createElement("div");
+            box.className = "auto-box";
+            box.textContent = sn.lines.join("\n");
+            d.appendChild(l);
+            d.appendChild(box);
+            body.appendChild(d);
+          }
+        }
+        var open = document.createElement("button");
+        open.className = "link";
+        open.textContent = "Open CLAUDE.md in your editor";
+        open.addEventListener("click", function () { X.openPath(json._file); });
+        body.appendChild(open);
+      }, function () {
+        var list = [];
+        for (var i = 0; i < rows.length; i++) list.push({ date: rows[i].date, text: rows[i].ta.value });
+        var tmp = X.path.join(X.ROOT, "launch", "notes-edit.json");
+        try {
+          X.fs.mkdirSync(X.path.dirname(tmp), { recursive: true });
+          X.fs.writeFileSync(tmp, JSON.stringify(list), "utf8");
+        } catch (e) { X.toast("Couldn't save: " + e.message, true); return; }
+        X.cli(["notes", "--aep", state.project.path, "--set-file", tmp, "--json"], function (e2, o2, j2) {
+          try { X.fs.unlinkSync(tmp); } catch (e) { /* ignore */ }
+          if (e2 || !j2) { X.toast("Couldn't save: " + (e2 ? e2.message : o2), true); return; }
+          X.toast("Notes saved. Claude reads them at the start of every session.");
+          closeSheet();
+        });
+      });
+    });
+  }
+  $("open-notes").addEventListener("click", openNotes);
 
   function openSkills() {
     X.cli(["skills", "list", "--json"].concat(aepArgs()), function (err, out, json) {
@@ -226,14 +303,20 @@
         for (var i = 0; i < json.skills.length; i++) {
           (function (s) {
             var row = document.createElement("label");
-            row.className = "skill" + (s.available ? "" : " unavailable");
+            row.className = "skill";
             var cb = document.createElement("input");
             cb.type = "checkbox";
             cb.checked = s.enabled && s.available;
             cb.disabled = !json.project || !s.available;
+            /* inactive skills are greyed with an OFF tag */
+            function mark() {
+              row.classList.toggle("off", !cb.checked);
+              row.querySelector(".src").textContent = !s.available ? "not installed" : cb.checked ? s.source : "off";
+            }
             cb.addEventListener("change", function () {
+              mark();
               X.cli(["skills", cb.checked ? "enable" : "disable", s.name, "--json"].concat(aepArgs()), function (e2, o2, j2) {
-                if (!j2) { X.toast("Couldn't change the skill: " + (e2 ? e2.message : o2), true); cb.checked = !cb.checked; }
+                if (!j2) { X.toast("Couldn't change the skill: " + (e2 ? e2.message : o2), true); cb.checked = !cb.checked; mark(); }
                 else refreshInfo();
               });
             });
@@ -251,12 +334,13 @@
             if (s.file) { txt.title = "Click the name to edit " + s.file; txt.querySelector("b").addEventListener("click", function (e) { e.preventDefault(); X.openPath(s.file); }); }
             row.appendChild(cb);
             row.appendChild(txt);
+            mark();
             body.appendChild(row);
           })(json.skills[i]);
         }
         var add = document.createElement("div");
         add.className = "row";
-        add.innerHTML = '<input type="text" id="new-skill" class="grow" placeholder="New skill, e.g. liquid-transitions"><button type="button" id="new-skill-btn">＋ New skill</button>';
+        add.innerHTML = '<input type="text" id="new-skill" class="grow" placeholder="New skill name, e.g. logo-reveal"><button type="button" id="new-skill-btn">+ New skill</button>';
         body.appendChild(add);
         var hint = document.createElement("div");
         hint.className = "hint";

@@ -20,19 +20,29 @@
   var term = null, fit = null, child = null, alive = false, buf = "";
 
   var CHIPS = [
-    ["💬 Do the comments", "Work through the open After Effects comments (list_comments): look at each target, make the change, check it with capture_frame, then resolve it with a one-line summary."],
-    ["👀 Review this comp", "Look at the active composition (get_composition, capture_frame with frames: 6) and give me a short motion review: timing, easing, spacing, hierarchy, readability. Don't change anything yet."],
-    ["✨ Animate selection", "Animate the layers I selected in After Effects (get_selection) in the style of the project brief. Plan the motion first in two or three lines, then do it and show me a contact sheet."],
-    ["🧹 Clean the project", "Use the project-cleanup skill: scan this project and propose a cleanup (folders, naming, unused items, missing footage). Show me the plan as a dry run before changing anything."],
-    ["📝 Fill the brief", "Ask me what this project is (style, rhythm and tempo, brand, audience, delivery), then save it with project_notes set_brief."],
-    ["🧰 Skills", "List the After Effects skills you have (get_skill) and tell me in one line each when you'd use them."],
+    /* [emoji, label, prompt] */
+    ["💬", "Do the comments", "Work through the open After Effects comments (list_comments): look at each target, make the change, check it with capture_frame, then resolve it with a one-line summary."],
+    ["👀", "Review this comp", "Look at the active composition (get_composition, capture_frame with frames: 6) and give me a short motion review: timing, easing, spacing, hierarchy, readability. Don't change anything yet."],
+    ["✨", "Animate selection", "Animate the layers I selected in After Effects (get_selection) in the style of the project brief. Plan the motion first in two or three lines, then do it and show me a contact sheet."],
+    ["🧹", "Clean the project", "Use the project-cleanup skill: scan this project and propose a cleanup (folders, naming, unused items, missing footage). Show me the plan as a dry run before changing anything."],
+    ["📝", "Fill the brief", "Ask me what this project is (style, rhythm and tempo, brand, audience, delivery), then save it with project_notes set_brief."],
+    ["🧰", "Skills", "List the After Effects skills you have (get_skill) and tell me in one line each when you'd use them."],
   ];
 
+  var FONT = "'Geist Mono', Menlo, 'SF Mono', Monaco, Consolas, monospace";
+
+  /* Colors come from the panel's CSS tokens, so the terminal follows the dark and light themes. */
   function theme() {
+    var css = getComputedStyle(document.documentElement);
+    var v = function (name) { return css.getPropertyValue(name).trim(); };
     var light = document.documentElement.classList.contains("light");
-    return light
-      ? { background: "#fbfbfb", foreground: "#1f1f1f", cursor: "#6f6be0", selectionBackground: "rgba(153,153,255,0.3)", black: "#1f1f1f", brightBlack: "#6b6b6b" }
-      : { background: "#1b1b1b", foreground: "#e6e6e6", cursor: "#9999ff", selectionBackground: "rgba(153,153,255,0.35)" };
+    var t = {
+      background: v("--term"), foreground: v("--fg"), cursor: v("--fg"), cursorAccent: v("--term"),
+      selectionBackground: light ? "rgba(229,37,27,0.18)" : "rgba(255,59,48,0.3)",
+      brightBlack: light ? "#8a8a8a" : "#5f5f5f",
+    };
+    if (light) t.black = v("--fg");
+    return t;
   }
 
   function overlay(title, sub, showStart) {
@@ -45,9 +55,9 @@
   function ensureTerm() {
     if (term || !Terminal) return !!term;
     term = new Terminal({
-      fontFamily: "Menlo, 'SF Mono', Monaco, Consolas, monospace",
+      fontFamily: FONT,
       fontSize: 11,
-      lineHeight: 1.1,
+      lineHeight: 1.2,
       cursorBlink: true,
       scrollback: 5000,
       macOptionIsMeta: true,
@@ -69,6 +79,14 @@
       return true;
     });
     if (window.ResizeObserver) new ResizeObserver(function () { refit(); }).observe($("term"));
+    /* xterm measures the cell size once: measure again when Geist Mono has loaded */
+    if (document.fonts && document.fonts.load) {
+      document.fonts.load("11px 'Geist Mono'").then(function () {
+        term.options.fontFamily = "Menlo";
+        term.options.fontFamily = FONT;
+        refit();
+      }, function () { /* keep the fallback */ });
+    }
     X.on("theme", function () { term.options.theme = theme(); });
     return true;
   }
@@ -119,7 +137,7 @@
   }
 
   function start(resume) {
-    if (!Terminal) { overlay("The terminal couldn't load", String(loadError && loadError.message || loadError) + "\nUse MCP > Terminal instead.", false); return; }
+    if (!Terminal) { overlay("The terminal couldn't load", String(loadError && loadError.message || loadError) + "\nUse Studio > Terminal instead.", false); return; }
     if (child) { stop(); setTimeout(function () { start(resume); }, 350); return; }
     var si = X.serverInfo();
     if (!si.nodePath || !si.serverPath) { overlay("Setup needed", "Run `node dist/index.js install` in the ae-mcp folder, then reopen this panel.", false); return; }
@@ -209,9 +227,13 @@
       var btn = document.createElement("button");
       btn.className = "chip";
       btn.type = "button";
-      btn.textContent = chip[0];
-      btn.title = chip[1];
-      btn.addEventListener("click", function () { say(chip[1]); });
+      var emo = document.createElement("span");
+      emo.className = "emo";
+      emo.textContent = chip[0];
+      btn.appendChild(emo);
+      btn.appendChild(document.createTextNode(chip[1]));
+      btn.title = chip[2];
+      btn.addEventListener("click", function () { say(chip[2]); });
       $("chips").appendChild(btn);
     })(CHIPS[c]);
   }
@@ -219,7 +241,6 @@
   $("term-start").addEventListener("click", function () { start(false); });
   $("term-continue").addEventListener("click", function () { start(true); });
   $("term-restart").addEventListener("click", function () { start(false); });
-  $("term-resume").addEventListener("click", function () { start(true); });
   $("term-stop").addEventListener("click", function () { if (child) { stop(); ended("Session stopped."); } });
 
   X.on("tab", function (t) { if (t === "claude") setTimeout(function () { refit(); if (term && alive) term.focus(); }, 260); });

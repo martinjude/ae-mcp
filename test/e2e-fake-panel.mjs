@@ -303,6 +303,17 @@ check(bj.audience === "Étudiants, ton chaleureux" && bj.style === "Épuré" && 
 out = cli("brief", "--dir", pdir, "--set", "nope=1");
 check(out.status === 1 && /unknown brief field/.test(out.stderr), "unknown brief fields are rejected");
 
+// Notes (the panel's CLAUDE.md sheet): dated bullets, sections the user added after Notes are kept
+writeFileSync(join(pdir, ".claude", "CLAUDE.md"), readFileSync(join(pdir, ".claude", "CLAUDE.md"), "utf8").replace(/\s*$/, "\n- 2026-01-02: Titles enter on the beat\n\n## Mine\nKeep me\n"));
+cli("notes", "--dir", pdir, "--add", "Layer names in English");
+let nj = JSON.parse(cli("notes", "--dir", pdir, "--json").stdout || "{}");
+check(nj.notes?.length === 2 && nj.notes[0].date === "2026-01-02" && nj.notes[1].text === "Layer names in English" && Array.isArray(nj.snapshot), "notes --json lists the dated notes and the snapshot");
+writeFileSync(join(home, "notes.json"), JSON.stringify([{ date: "2026-01-02", text: "Titles enter on the beat, 12f" }, { date: null, text: "" }, { text: "Nulls named CTRL_*" }]));
+cli("notes", "--dir", pdir, "--set-file", join(home, "notes.json"));
+nj = JSON.parse(cli("notes", "--dir", pdir, "--json").stdout || "{}");
+const nmd = readFileSync(join(pdir, ".claude", "CLAUDE.md"), "utf8");
+check(nj.notes.length === 2 && nj.notes[0].text === "Titles enter on the beat, 12f" && /^\d{4}-\d{2}-\d{2}$/.test(nj.notes[1].date) && /## Mine\nKeep me/.test(nmd) && !/Layer names in English/.test(nmd), "notes --set-file replaces the bullets (empty ones dropped) and keeps the user's sections");
+
 console.log("\nActivity hooks (Claude Code sessions)");
 const hook = (event, input) => spawnSync(process.execPath, [join(root, "dist", "hook.js"), event], { input: JSON.stringify(input), encoding: "utf8", env: { ...process.env, AEMCP_HOME: home } });
 const sess = () => JSON.parse(readFileSync(join(home, "bridge", "sessions", "s-1.json"), "utf8"));

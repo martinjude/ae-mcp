@@ -12,6 +12,7 @@ import { asciiJson, cepPanelDir, EXTENSION_ID, manifestVersion, packageRoot, pan
 import {
   applyPermissionMode, BRIEF_SECTIONS, type Brief, defaultPermissionMode, ensureContext, isPermissionMode, isProjectDir, PERMISSION_HELP,
   PERMISSION_MODES, type ProjectTarget, readBrief, readPermissionMode, renderBrief, targetForAep, targetForDir, writeBrief, briefText,
+  type Note, parseNotes, readNotesIn, snapshotSections, writeNotes,
 } from "./project-context.js";
 import { allSkills, createUserSkill, readProjectSettings, setSkillEnabled, syncSkills } from "./skills.js";
 import { allTools } from "./tools/index.js";
@@ -434,6 +435,30 @@ function cmdBrief(args: string[]) {
   else console.log(renderBrief(b));
 }
 
+/** The project notes (dated bullets in CLAUDE.md) and the generated snapshot; --set-file replaces the bullets. */
+function cmdNotes(args: string[]) {
+  const t = projectTarget(args);
+  if (!t) { console.error(`${BAD} ${NO_PROJECT}`); process.exitCode = 2; return; }
+  const file = flag(args, "--set-file"), add = flag(args, "--add");
+  try {
+    if (file) {
+      const list = JSON.parse(readFileSync(file, "utf8").replace(/^﻿/, ""));
+      if (!Array.isArray(list)) throw new Error("--set-file needs a JSON array of {date, text}");
+      writeNotes(t, list as Note[]);
+    } else if (add) {
+      writeNotes(t, [...parseNotes(readNotesIn(t.dir, true)), { date: null, text: add }]);
+    }
+  } catch (e: any) {
+    console.error(`${BAD} ${e?.message ?? e}`);
+    process.exitCode = 1;
+    return;
+  }
+  const notes = parseNotes(readNotesIn(t.dir, true));
+  if (args.includes("--json")) console.log(asciiJson({ _file: join(t.dir, ".claude", "CLAUDE.md"), notes, snapshot: snapshotSections(t.dir) }));
+  else if (file || add) console.log(`${OK} Notes saved in ${t.dir}/.claude/CLAUDE.md`);
+  else console.log(notes.length ? notes.map((n) => `- ${n.date ? `${n.date}: ` : ""}${n.text}`).join("\n") : "No notes yet.");
+}
+
 /* ------------------------------------------------------------------ panel commands (JSON) */
 
 /** What the panel shows for a project: folder, permissions, skills, brief. */
@@ -610,6 +635,8 @@ Usage:
   ae-mcp brief [--aep FILE | --dir DIR] [--set key=value ...] [--json]
                        show or edit the project brief (style, rhythm, bpm, brand, audience, delivery,
                        instructions) that Claude reads from .claude/CLAUDE.md
+  ae-mcp notes [--aep FILE | --dir DIR] [--add TEXT] [--json]
+                       show or add the project notes (dated conventions in .claude/CLAUDE.md)
   ae-mcp link          register the server with Claude Code for every folder (user scope) and
                        remove per-folder duplicates;  ae-mcp unlink  removes it
   ae-mcp install       install/update the AE MCP panel (Window > Extensions > AE MCP); --copy copies
@@ -669,6 +696,9 @@ export async function runCli(argv: string[]): Promise<boolean> {
       return true;
     case "brief":
       cmdBrief(rest);
+      return true;
+    case "notes":
+      cmdNotes(rest);
       return true;
     case "config":
       console.log(clientConfig());

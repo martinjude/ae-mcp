@@ -1,8 +1,8 @@
 # ae-mcp — After Effects MCP server
 
 An MCP (Model Context Protocol) server for Adobe After Effects, made of two parts: a dockable panel
-inside After Effects (**AE MCP**: an MCP console and Claude Code in a terminal tab, with comments, skills
-and an animated robot), and a server that MCP clients (Claude Code, Claude Desktop and others) launch.
+inside After Effects (**AE MCP**: a studio console, Claude Code in a terminal tab and comments, with
+project memory, skills and Bit, an 8-bit mascot), and a server that MCP clients (Claude Code, Claude Desktop and others) launch.
 
 ```
 MCP client ──stdio──▶ ae-mcp server ──JSON files──▶ AE MCP panel (CEP) ──evalScript──▶ After Effects
@@ -11,9 +11,11 @@ MCP client ──stdio──▶ ae-mcp server ──JSON files──▶ AE MCP p
 
 ## What's new in 0.5
 
-- **A real panel (CEP) with two tabs.** *MCP*: connection, sessions, permissions, brief, skills, comments,
-  tools and the activity log. *Claude*: Claude Code running inside the panel (xterm.js + node-pty), with
-  one-click prompts (Do the comments, Review this comp, Animate selection, Clean the project...) and Resume.
+- **A real panel (CEP) with three tabs**, in the same look as the Illustrator MCP panel (near-black cards,
+  pill buttons, Geist type, red as the only accent). *Studio*: session (new or resumed conversation,
+  permissions), memory (brief, notes, skills), tools, connection and the activity log. *Claude*: Claude Code
+  running inside the panel (xterm.js + node-pty), with one-click prompts (Do the comments, Review this comp,
+  Animate selection, Clean the project...). *Comments*: pin requests on what is selected in After Effects.
 - **Smooth cursor.** The old ScriptUI panel ran a script on After Effects' main thread every 150 ms to poll for
   requests, which made the cursor, hovers and drags feel like something sat on top of After Effects. The new
   panel waits in its own Node.js (fs.watch) and only asks After Effects to run a script when Claude sends a
@@ -24,9 +26,12 @@ MCP client ──stdio──▶ ae-mcp server ──JSON files──▶ AE MCP p
 - **Plan mode is for direction**: while planning, Claude can look (inspect, capture frames, read comments and
   skills) but edits and scripts are refused automatically, so you never get a permission prompt mid-plan.
   Outside plan mode, every After Effects tool runs without asking by default (`all`).
-- **A livelier robot** on a stage at the top of the panel: it hammers keyframes, sweeps a lens, sketches
-  storyboards while planning, jumps when it needs you, backflips when done, and drops a keyframe on a little
-  timeline for every command. Click it.
+- **Bit**, the 8-bit robo-skull shared with the Illustrator MCP panel, shows what Claude is doing: HUD scan
+  while thinking, a checklist in plan mode, a target reticle while it inspects, a guitar shred while it
+  edits, a pixel progress bar while After Effects renders, a red "!" when it needs you, rock horns when a
+  turn is done. Its eyes follow your cursor; hover, click, pet or drag it, and try typing `rock` or `a7x`.
+  The line under the header says the same in color (red thinking, white planning, cyan inspecting, amber
+  editing, green rendering and done).
 
 ## Setup
 
@@ -46,18 +51,21 @@ panel instead.
 
 Then:
 1. Restart After Effects and open **Window > Extensions > AE MCP**. Dock it anywhere.
-2. Click **▶ Claude in the panel** (or open the **Claude** tab): Claude Code starts in the project's folder,
-   already connected, with your brief, notes, comments and skills. **Terminal** opens it in Terminal.app instead.
+2. Click **▶ Start in Claude tab** in *Studio* (pick *Resume last* under *Conversation* to continue the last
+   one), or open the **Claude** tab: Claude Code starts in the project's folder, already connected, with your
+   brief, notes, comments and skills. **Terminal** opens it in Terminal.app instead.
    Or, in any terminal: `ae-mcp claude` (extra arguments go to `claude`, e.g. `ae-mcp claude --continue`).
 
 ### Comments for Claude
 
-Select something in After Effects (a composition, layers, properties or keyframes, or project items), click
-**＋ Comment** in the panel and write what should change. The comment remembers the comp, the layer ids, the
-property paths, the selected keyframe times and the playhead. **Go to** puts all of that back on screen.
+Select something in After Effects (a composition, layers, properties or keyframes, or project items), open
+the **Comments** tab and write what should change, then **+ Comment** (⌘↩). The composer reads the selection
+when the tab opens and when you start typing; **↻ Use selection** reads it again (never on a timer, so After
+Effects isn't disturbed). The comment remembers the comp, the layer ids, the property paths, the selected
+keyframe times and the playhead; click a comment to put all of that back on screen.
 Claude sees open comments in `ae_status`, gets their targets with `list_comments` (current names, even if
-layers were renamed or moved), does the work and resolves each one with `resolve_comment` and a summary
-(the robot celebrates). **Send to Claude** asks it to work through them. Stored in `.claude/comments.json`
+layers were renamed or moved), does the work and resolves each one with `resolve_comment` and a summary.
+**Send to Claude →** asks it to work through them. Stored in `.claude/comments.json`
 next to the project (`ae-mcp comments ...` from a terminal).
 
 ### Skills
@@ -70,9 +78,9 @@ only offered when that script or plugin is installed. Your own skills live in
 `~/Library/Application Support/ae-mcp/skills/<name>/SKILL.md` (Skills… > New skill in the panel), apply to
 every project, and replace a bundled skill with the same name. Turn skills on or off per project in the panel.
 
-The panel's dot shows the connection state: **green** when an MCP client is connected, **orange**
+The status card's dot shows the connection state: **green** when an MCP client is connected, **amber**
 while it waits for a client, **red** when something is wrong, and **gray** when the bridge is stopped.
-Above it, the robot and a bold line say what Claude is doing and
+Bit and the card's activity line say what Claude is doing and
 whether you should keep your hands off (see [Working alongside Claude](#working-alongside-claude)), then
 the AE version, the engine version, and a log of commands in plain words.
 `ae-mcp doctor` checks everything from the terminal, including whether Claude Code is linked.
@@ -139,7 +147,7 @@ these settings: there is deliberately no tool for it.
 
 ### Project brief: style, rhythm and everything Claude should know
 
-Click **Brief…** in the panel (or `ae-mcp brief --set style="…" --set bpm=124`) to describe the project:
+Click **Brief** in *Studio > Memory* (or `ae-mcp brief --set style="…" --set bpm=124`) to describe the project:
 **Style & look**, **Rhythm & timing** (with an optional tempo in BPM, so Claude can place keyframes on
 beats: 1 beat = 60/BPM s), **Brand**, **Audience & tone**, **Delivery** and **Instructions for Claude**.
 It is saved at the top of the project's `.claude/CLAUDE.md`, which Claude Code reads at the start of every
@@ -160,6 +168,8 @@ When the server works with a **saved** project, it creates a `.claude` folder ne
 ae-mcp only rewrites the snapshot block of `CLAUDE.md` (and the brief block when you save the brief);
 everything else is yours. The model records
 conventions with `project_notes` (`add_note`), and `ae_status` returns the notes to any MCP client.
+**CLAUDE.md** in *Studio > Memory* shows the notes (edit, add or empty one to delete it) and the snapshot;
+`ae-mcp notes [--add TEXT]` does the same from a terminal.
 Turn it off with `"projectContext": false` in `config.json` or `AEMCP_PROJECT_CONTEXT=0`.
 
 ## Working alongside Claude
@@ -167,20 +177,21 @@ Turn it off with `"projectContext": false` in `config.json` or `AEMCP_PROJECT_CO
 **What Claude is doing, and when to keep your hands off.** After Effects runs one script at a time on its
 main thread: during a command it is frozen, between commands it is yours. The panel tells you which is which:
 
-| Robot | Panel says | Your move |
+| Bit | Panel says | Your move |
 |---|---|---|
-| hammering | *Claude: Keyframing Title > Position in "Main"* | Hands off for a moment: it is editing. |
-| magnifying glass | *Claude: Looking at 6 frames* | It is only looking. |
-| thought bubble | *Claude is working (1m 05s) - last: Adding the text "Hello", 3s ago* | It may change that comp any second: work in another comp or wait. |
-| "!" | *Claude needs you in the terminal: ...permission...* | Approve or answer there. After Effects is yours meanwhile. |
-| happy | *Claude is done.* | Your turn. |
-| dozing / idle | *Claude is not connected / Claude is idle.* | Work freely. |
+| shreds its guitar (amber line) | *Keyframing Title > Position (3 keys)…* | Hands off for a moment: it is editing. |
+| target reticle (cyan line) | *Looking at 6 frames…* | It is only looking. |
+| progress bar (green line) | *Rendering (After Effects is busy until it finishes)…* | Wait: After Effects is rendering. |
+| HUD scan (red line) | *Thinking… 1m 05s* | It may change that comp any second: work in another comp or wait. |
+| jaw drops, red "!" | *Needs you: ...permission...* | Approve or answer in the Claude tab. After Effects is yours meanwhile. |
+| rock horns (green sweep) | *Done! Your turn.* | Your turn. |
+| dozing / idle | *Ready* | Work freely. |
 
 Sessions started from the panel's **Launch** button or `ae-mcp claude` know exactly when a turn starts and
 ends (Claude Code hooks: `UserPromptSubmit`, `Stop`, `Notification`). Other clients fall back to "a command
 in the last 20 s". Every request carries a plain-language label ("Copying "Click" onto Button 1, Button 2"),
-which is also what the log shows. Untick **Animate** for still frames. The robot's frames ship with the
-server (written to `bridge/sprites`), like the engine.
+which is also what the log shows. Untick **Animations** (Studio > Connection) for still frames. The legacy
+ScriptUI panel's robot frames ship with the server (written to `bridge/sprites`), like the engine.
 
 **If you switch compositions while Claude works**, its next commands that don't name a comp keep going to
 the comp it was working in (with a warning telling it you switched), instead of landing in yours. After 90 s
@@ -301,8 +312,9 @@ npm run test:live   # runs every tool in a real After Effects (panel open), in a
   add a `ToolDef` with the same name in `src/tools`, and a label for the panel in `src/activity.ts`.
 - Engine code that writes times goes through `L.snapTime` (frame grid); in points through `L.setInOut`
   (After Effects 2026 drags the out point along when a synthetic layer's in point changes).
-- The panel lives in `panel/` (CEP: `index.html`, `js/panel.js` bridge + state, `console.js` MCP tab, `agent.js`
-  Claude tab, `comments.js`, `mascot.js` the robot on a canvas). Debug it in Chrome at `localhost:8092`
+- The panel lives in `panel/` (CEP: `index.html`, `css/panel.css` the design tokens, `js/panel.js` bridge + state,
+  `console.js` Studio tab, `agent.js` Claude tab, `comments.js` Comments tab, `mascot.js` + `bit-sprites.js` Bit on
+  a canvas). Fonts (Geist, Geist Mono) and xterm are copied into `panel/vendor` by `scripts/vendor.mjs`. Debug it in Chrome at `localhost:8092`
   (`panel/.debug`); reload with right-click > Reload. `dist/pty-host.js` runs Claude in a pseudo-terminal with
   the user's Node (node-pty, python3 fallback).
 - The legacy ScriptUI panel's robot lives in `src/sprites.ts` (20x16 pixel grids).

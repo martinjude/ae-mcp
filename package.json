@@ -1,7 +1,7 @@
 {
   "name": "ae-mcp",
   "version": "0.5.0",
-  "description": "Model Context Protocol server for Adobe After Effects, with a dockable panel: MCP console, embedded Claude Code terminal, comments on layers, skills and an animated robot.",
+  "description": "Model Context Protocol server for Adobe After Effects, with a dockable panel: studio console, embedded Claude Code terminal, comments on layers, project memory, skills and Bit, an 8-bit mascot.",
   "type": "module",
   "bin": {
     "ae-mcp": "dist/index.js"
@@ -40,6 +40,7 @@
     "@xterm/addon-fit": "^0.10.0",
     "@xterm/xterm": "^5.5.0",
     "acorn": "^8.15.0",
+    "geist": "^1.9.2",
     "typescript": "^5.6.0"
   }
 }

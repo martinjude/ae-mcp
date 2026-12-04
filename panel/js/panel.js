@@ -9,7 +9,8 @@
  * CEP timers also survive modal dialogs (saving, Save a Copy, alerts), so the bridge never "pauses".
  *
  * This file also exposes window.AEMCP, used by the other scripts: shared state, the server CLI (run with
- * the user's Node from install.json), events, tabs, the log and toasts.
+ * the user's Node from install.json), events, tabs, the log and toasts. mascot.js draws Bit from the
+ * "mood" events render() emits.
  */
 (function () {
   "use strict";
@@ -45,9 +46,10 @@
     language: null,
     panelVersion: "?",
     testing: false,
-    tab: "mcp",
+    tab: "studio",
     pty: null,
     mascot: null,
+    flash: null,
   };
 
   var listeners = {};
@@ -113,13 +115,12 @@
     });
   }
 
+  /* The panel keeps its own palette (panel.css); After Effects' UI brightness only picks dark or light. */
   function applyTheme(skin) {
     if (!skin || !skin.panelBackgroundColor) return;
     var c = skin.panelBackgroundColor.color;
-    var root = document.documentElement;
-    root.style.setProperty("--bg", "rgb(" + Math.round(c.red) + "," + Math.round(c.green) + "," + Math.round(c.blue) + ")");
     var lum = (0.299 * c.red + 0.587 * c.green + 0.114 * c.blue) / 255;
-    root.classList.toggle("light", lum > 0.55);
+    document.documentElement.classList.toggle("light", lum > 0.55);
   }
 
   /* Keep the keys After Effects would otherwise take (Tab, arrows, Esc, Delete, Space...) while the panel has focus. */
@@ -490,7 +491,7 @@
   function show(kind, title, subtitle) {
     $("dot").className = "dot " + kind;
     $("title").textContent = title;
-    $("subtitle").textContent = subtitle ? " · " + subtitle : "";
+    $("subtitle").textContent = subtitle || "";
     $("subtitle").title = subtitle || "";
   }
 
@@ -520,8 +521,9 @@
     return false;
   }
 
-  /**
-   * What the robot does, and the bold activity line.
+  /*
+   * What Bit does (m), the activity line in the status card (text, cls) and the workbar under the header
+   * (bar): think, plan, inspect, edit, render, alert, done, error, idle (Claude connected) or "" (hidden).
    * m: off | sleep | idle | think | plan | look | edit | render | alert | oops | happy
    */
   function activityView() {
@@ -534,38 +536,52 @@
       else if (s.state === "working") sess = sess || s;
       if (s.state === "idle" && s.finishedAt && now - s.finishedAt < 6000) done = s;
     }
-    var kindOf = function (k) { return k === "inspect" ? "look" : k === "render" ? "render" : "edit"; };
-    var bar = planning ? "plan" : "on";
     if (!state.running) return { m: "off", text: "", bar: "" };
-    if (state.error) return { m: "oops", text: "Something's wrong (see Connection)", cls: "alert", bar: "" };
+    if (state.error) return { m: "oops", text: "Something's wrong (see Connection)", cls: "alert", bar: "error" };
     if (waiting) return { m: "alert", text: "Needs you: " + (waiting.message || "answer in the Claude tab"), cls: "alert", bar: "alert" };
-    if (state.lastError && now - state.lastError < 4000) return { m: "oops", text: "Oops, a command failed (Claude will retry)", cls: "alert", bar: planning || sess ? bar : "" };
-    if (state.busy && !state.busy.internal) return { m: kindOf(state.busy.kind), text: state.busy.label + "…", bar: bar, label: state.busy.label };
-    if (state.lastDone && now - state.lastDone.time < 1500) return { m: kindOf(state.lastDone.kind), text: (state.lastDone.label || "") + "…", bar: bar, label: state.lastDone.label };
+    if (state.lastError && now - state.lastError < 4000) return { m: "oops", text: "Oops, a command failed (Claude will retry)", cls: "alert", bar: "error" };
+    var job = state.busy && !state.busy.internal ? state.busy : state.lastDone && now - state.lastDone.time < 1500 ? state.lastDone : null;
+    if (job) {
+      var k = job.kind === "inspect" ? "inspect" : job.kind === "render" ? "render" : "edit";
+      return { m: k === "inspect" ? "look" : k, text: (job.label || "") + "…", bar: k, label: job.label };
+    }
     if (planning) return { m: "plan", text: "Planning… " + dur(now - (planning.turnStartedAt || planning.since)), cls: "plan", bar: "plan" };
-    if (sess) return { m: "think", text: "Thinking… " + dur(now - (sess.turnStartedAt || sess.since)), bar: "on" };
-    if (!hasHooks() && state.lastCommandAt && now - state.lastCommandAt < 20000) return { m: "think", text: "Claude is working…", bar: "on" };
-    if (done) return { m: "happy", text: "Done! Your turn.", cls: "done", bar: "" };
+    if (sess) return { m: "think", text: "Thinking… " + dur(now - (sess.turnStartedAt || sess.since)), bar: "think" };
+    if (!hasHooks() && state.lastCommandAt && now - state.lastCommandAt < 20000) return { m: "think", text: "Claude is working…", bar: "think" };
+    if (done) return { m: "happy", text: "Done! Your turn.", cls: "done", bar: "done" };
     if (!clientNames().length && !state.pty) return { m: "sleep", text: "", bar: "" };
-    return { m: "idle", text: "", bar: "" };
+    return { m: "idle", text: "", bar: "idle" };
+  }
+
+  /* A short message in the status card's activity line (Bit's target lock flashes TARGET ACQUIRED). */
+  function flashStatus(text, ms) {
+    state.flash = text ? { text: String(text), until: Date.now() + (ms || 1200) } : null;
+    render();
+    if (text) setTimeout(render, (ms || 1200) + 20);
   }
 
   function render() {
     var names = clientNames();
     var proj = state.project.name ? state.project.name + (state.project.path ? "" : " (unsaved)") : "no project";
+    var where = proj + (state.project.comp ? " · " + state.project.comp : "");
     if (state.error) show("bad", "Error", state.error);
-    else if (!state.running) show("", "Stopped", "start the bridge in Connection");
-    else if (names.length) show(state.busy && !state.busy.internal ? "busy" : "ok", "Connected", proj);
-    else if (state.pty) show("ok", "Ready", proj);
-    else show("wait", "Ready", proj);
+    else if (!state.running) show("", "Stopped", "Click Start (Studio > Connection) to accept MCP connections.");
+    else if (names.length) show(state.busy && !state.busy.internal ? "busy" : "ok", "Connected", names.join(", ") + " · " + where);
+    else if (state.pty) show("ok", "Ready", "Claude is running in " + path.basename(state.pty.cwd || "") + " (Claude tab) · " + where);
+    else show("wait", "Ready", (state.project.name ? proj + " · " : "") + "start Claude in the Claude tab.");
 
     var av = activityView();
     state.view = av;
+    var flash = state.flash && state.flash.until > Date.now() ? state.flash : null;
+    if (!flash) state.flash = null;
     var act = $("activity");
-    act.textContent = av.text;
-    act.title = av.text;
-    act.className = "activity" + (av.cls ? " " + av.cls : "");
-    $("workbar").className = "workbar" + (av.bar ? " " + av.bar : "");
+    var text = flash ? flash.text : av.text;
+    if (act.textContent !== text) { act.textContent = text; act.title = text; }
+    act.className = "activity" + (flash ? " flash" : av.cls ? " " + av.cls : "");
+    $("status-card").classList.toggle("flash", !!flash);
+    /* restarting the class would restart the animation: only touch it when the state changes */
+    var bar = "workbar" + (av.bar ? " " + av.bar : "");
+    if ($("workbar").className !== bar) $("workbar").className = bar;
     if (state.mascot !== av.m) {
       var prev = state.mascot;
       state.mascot = av.m;
@@ -574,7 +590,7 @@
 
     $("toggle").textContent = state.running ? "Stop" : "Start";
     $("test").disabled = !cep || state.testing;
-    $("conn-sub").textContent = state.running ? (names.length ? names.length + " client(s)" : "waiting for a client") : "stopped";
+    $("conn-sub").textContent = state.running ? "file bridge · " + (names.length ? names.length + " client(s)" : "waiting for a client") : "stopped";
 
     var rows = [
       ["After Effects", state.hostVersion + (state.language ? " (" + state.language + ")" : "")],
@@ -647,12 +663,11 @@
   /* ------------------------------------------------------------------ tabs */
 
   function showTab(name) {
-    if (name !== "mcp" && name !== "claude") name = "mcp";
+    if (name !== "studio" && name !== "claude" && name !== "comments") name = "studio"; /* "mcp" before 0.6 */
     state.tab = name;
     var btns = document.querySelectorAll(".tab-btn"), pages = document.querySelectorAll(".tab-page"), i;
     for (i = 0; i < btns.length; i++) btns[i].classList.toggle("active", btns[i].getAttribute("data-tab") === name);
     for (i = 0; i < pages.length; i++) pages[i].classList.toggle("active", pages[i].id === "tab-" + name);
-    document.body.classList.toggle("compact", name === "claude");
     pref("tab", name);
     emit("tab", name);
   }
@@ -724,6 +739,7 @@
     on: on, emit: emit, cli: cli, serverInfo: serverInfo, childEnv: childEnv, openPath: openPath,
     enqueue: enqueue, esLiteral: esLiteral, render: render, toast: toast, addInfo: addInfo, copyText: copyText,
     showTab: showTab, pref: pref, dur: dur, ago: ago, refreshProject: refreshProject, activityView: activityView,
+    flashStatus: flashStatus, animate: function () { return $("animate").checked; },
   };
 
   setInterval(function () {
@@ -735,13 +751,13 @@
     if (state.running && !document.hidden && Date.now() - (state.projectAt || 0) > PROJECT_REFRESH_IDLE_MS) refreshProject(false);
   }, HEARTBEAT_MS);
 
-  /* other scripts (mascot, console, agent, comments) register their listeners first, then we start */
+  /* other scripts (console, agent, comments, mascot) register their listeners first, then we start */
   function boot() {
     readClients();
     if (pref("autostart") !== "0") start();
     else { heartbeat(); render(); }
     refreshProject(true);
-    showTab(pref("tab") || "mcp");
+    showTab(pref("tab") || "studio");
     emit("ready");
   }
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", boot);
